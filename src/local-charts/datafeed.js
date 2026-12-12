@@ -2,126 +2,124 @@ function createLocalDatafeed({ state, trades, resolutions, scanLoadedTrades, sch
   const { secondsEnabled, ticksEnabled, SECOND_MULTIPLIERS, MAX_TICKS_PER_SYMBOL,
     isSecondsResolution, isTickResolution, supportsTickBars, symbolCode, patchResolutionList } = resolutions;
   const { getBucket } = trades;
-  const customSubscriptions = new Map();
   const wrappedDatafeeds = new WeakMap();
 
-  function subscribeSecondsBars(symbolInfo, seconds, onRealtime, listenerGuid) {
-    const code = symbolCode(symbolInfo);
-    const bucket = getBucket(code);
-    const useKrw = wantsKrw(symbolInfo);
-    const initialBars = cachedAggregateSeconds(bucket, symbolInfo, seconds);
-    let lastBar = initialBars[initialBars.length - 1] ?? null;
-    const interval = 1_000 * seconds;
-    let deliveryFrame = null;
-    let disposed = false;
-    const deliverLatestBar = () => {
-      deliveryFrame = null;
-      if (!disposed && lastBar)
-        onRealtime({
-          ...lastBar,
-        });
-    };
-    const listener = (incomingCode, tick) => {
-      if (incomingCode !== code) return;
-      const price = tickPrice(tick, useKrw);
-      if (null == price) return;
-      const time = Math.floor(tick.time / interval) * interval;
-      if (!lastBar || time > lastBar.time) {
-        lastBar = createBar(time, price, tick.volume);
-      } else {
-        if (time !== lastBar.time) return;
-        // Keep every raw tick in OHLCV, but ask TradingView to redraw at most
-        // once per display frame. This removes the high-volume seconds lag.
-        lastBar = updateBar({ ...lastBar }, price, tick.volume);
-      }
-      if (deliveryFrame == null && !disposed)
-        deliveryFrame =
-          typeof requestAnimationFrame === "function" ? requestAnimationFrame(deliverLatestBar) : setTimeout(deliverLatestBar, 16);
-    };
-    const stopListening = trades.onTick(listener);
-    customSubscriptions.set(listenerGuid, () => {
-      disposed = true;
-      stopListening();
-      if (null != deliveryFrame) {
-        if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(deliveryFrame);
-        clearTimeout(deliveryFrame);
-        deliveryFrame = null;
-      }
-    });
+  function localResolution(symbolInfo, resolution) {
+    if (secondsEnabled && /^\d+S$/.test(resolution))
+      return { unit: "S", size: isSecondsResolution(resolution) };
+    if (ticksEnabled && /^\d+T$/.test(resolution))
+      return { unit: "T", size: supportsTickBars(symbolInfo) ? isTickResolution(resolution) : null };
+    return null;
   }
 
-  function subscribeTickBars(symbolInfo, count, onRealtime, listenerGuid, onResetCache) {
+  function firstBarAtOrAfter(bars, time) {
+    let low = 0, high = bars.length;
+    while (low < high) {
+      const middle = (low + high) >>> 1;
+      if (bars[middle].time < time) low = middle + 1;
+      else high = middle;
+    }
+    return low;
+  }
+
+  function subscribeLocalBars(symbolInfo, { unit, size }, onRealtime, onResetCache) {
     const code = symbolCode(symbolInfo);
-    const bucket = getBucket(code);
     const useKrw = wantsKrw(symbolInfo);
-    const initial = cachedAggregateTickBars(bucket, symbolInfo, count);
-    let lastBar = initial.bars.at(-1) ? { ...initial.bars.at(-1) } : null;
-    let lastCount = initial.lastCount;
-    let ordinal = initial.ordinal;
-    let version = bucket.version;
+    const interval = 1000 * size;
+    const useFrame = typeof requestAnimationFrame === "function" && typeof cancelAnimationFrame === "function";
+    let bucketRef, version, lastBar, ordinal;
     let deliveryFrame = null;
+    let resetTimer = null;
     let disposed = false;
-    let resetting = false;
-    const pendingBars = new Map();
-    const reset = () => {
-      resetting = true;
-      pendingBars.clear();
+    let pendingBars = [];
+
+    function readSnapshot(bucket) {
+      bucketRef = new WeakRef(bucket);
+      version = bucket.version;
+      if (unit === "T") {
+        const snapshot = cachedAggregateTickBars(bucket, symbolInfo, size);
+        ordinal = snapshot.ordinal;
+        lastBar = snapshot.bars.at(-1);
+      } else {
+        lastBar = cachedAggregateSeconds(bucket, symbolInfo, size).at(-1);
+      }
+      // Only the subscription owns this copy. History and chart callbacks get separate copies.
+      if (lastBar) lastBar = { ...lastBar };
+    }
+    readSnapshot(getBucket(code));
+
+    function reset() {
+      pendingBars.length = 0;
+      scheduleTickChartReset(code, size, unit);
+      // A chart can reload history without replacing this subscription. Merge all
+      // mutations in this batch and restart from the corrected grouping once.
+      resetTimer = setTimeout(() => {
+        resetTimer = null;
+        if (!disposed && trades.hasBucket(code)) readSnapshot(getBucket(code));
+      }, 0);
       onResetCache?.();
-      scheduleTickChartReset(code, count);
-    };
-    const deliver = () => {
+    }
+
+    function deliver() {
       deliveryFrame = null;
-      if (disposed || resetting) return;
-      const bars = [...pendingBars.values()];
-      pendingBars.clear();
-      // 한 프레임에 여러 틱봉이 완성되어도 중간 봉을 생략하지 않는다.
+      const bars = pendingBars;
+      pendingBars = [];
       for (const bar of bars) {
-        if (disposed || resetting) break;
+        if (disposed || resetTimer != null) break;
         onRealtime({ ...bar });
       }
-    };
-    const listener = (incomingCode, tick) => {
-      if (incomingCode !== code || disposed || resetting) return;
-      if (bucket.version !== version + 1 || bucket.lastMutation !== "append") {
-        // 과거 체결이 뒤늦게 추가되면 묶음 경계가 달라질 수 있으므로 로컬 캐시를 다시 읽는다.
+    }
+
+    function listener(incomingCode, tick) {
+      if (incomingCode !== code || disposed || resetTimer != null) return;
+      const bucket = getBucket(code);
+      const sameBucket = bucket === bucketRef.deref();
+      if (sameBucket && version === bucket.version) return; // Already included in a new subscriber's snapshot.
+      // Promoting the last zero-volume quote at identical time and prices adds
+      // exactly one execution. Other corrections require a fresh snapshot.
+      const incremental = bucket.lastMutation === "append" || bucket.lastMutation === "promote";
+      if (!sameBucket || bucket.version !== version + 1 || !incremental) {
         reset();
         return;
       }
       version = bucket.version;
-      if (!isCountedTrade(tick)) return;
+      if (unit === "T" && !isCountedTrade(tick)) return;
       const price = tickPrice(tick, useKrw);
-      const group = Math.floor(ordinal / count);
-      const position = ordinal % count;
-      ordinal += 1;
-      if (position === 0) {
-        lastBar = createBar(tickBarTime(bucket, count, group, tick.time), price, tick.volume);
-      } else if (lastBar && lastCount === position) {
-        lastBar = updateBar({ ...lastBar }, price, tick.volume);
+      if (price == null) return;
+      if (unit === "T") {
+        const group = Math.floor(ordinal / size);
+        const position = ordinal % size;
+        ordinal += 1;
+        if (position === 0) lastBar = createBar(tickBarTime(bucket, size, group, tick.time), price, tick.volume);
+        else if (lastBar) updateBar(lastBar, price, tick.volume);
+        else return; // The beginning of this group has already been evicted.
       } else {
-        // 보관 한도로 첫 묶음의 일부만 남아 있으면 다음 완전한 묶음부터 표시한다.
-        lastCount = position + 1;
-        return;
+        const time = Math.floor(tick.time / interval) * interval;
+        if (!lastBar || time > lastBar.time) lastBar = createBar(time, price, tick.volume);
+        else updateBar(lastBar, price, tick.volume);
       }
-      lastCount = position + 1;
-      pendingBars.set(lastBar.time, lastBar);
-      if (pendingBars.size > MAX_TICKS_PER_SYMBOL) {
-        // 백그라운드 탭에서 RAF가 멈춘 동안에도 배달 대기열의 메모리를 제한한다.
+      // Coalesce changes within a bar, never across bar boundaries in the same frame.
+      if (pendingBars.at(-1) !== lastBar) pendingBars.push(lastBar);
+      if (pendingBars.length > MAX_TICKS_PER_SYMBOL) {
         reset();
         return;
       }
-      if (deliveryFrame == null) deliveryFrame = typeof requestAnimationFrame === "function" ? requestAnimationFrame(deliver) : setTimeout(deliver, 16);
-    };
-    const stopListening = trades.onTick(listener);
-    customSubscriptions.set(listenerGuid, () => {
+      if (deliveryFrame == null) deliveryFrame = useFrame ? requestAnimationFrame(deliver) : setTimeout(deliver, 16);
+    }
+
+    const stopListening = trades.onTick(listener, code);
+    return () => {
       disposed = true;
       stopListening();
-      pendingBars.clear();
+      pendingBars.length = 0;
+      if (resetTimer != null) clearTimeout(resetTimer);
       if (deliveryFrame != null) {
-        if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(deliveryFrame);
-        clearTimeout(deliveryFrame);
+        if (useFrame) cancelAnimationFrame(deliveryFrame);
+        else clearTimeout(deliveryFrame);
       }
-    });
+    };
   }
+
   function wrapDatafeed(datafeed) {
     if (!datafeed || typeof datafeed !== "object") return datafeed;
     const existing = wrappedDatafeeds.get(datafeed);
@@ -158,61 +156,78 @@ function createLocalDatafeed({ state, trades, resolutions, scanLoadedTrades, sch
         );
     if (originalGetBars)
       overrides.getBars = (symbolInfo, resolution, periodParams, onResult, onError) => {
-        const seconds = secondsEnabled ? isSecondsResolution(resolution) : null;
-        const count = ticksEnabled ? isTickResolution(resolution) : null;
-        if (ticksEnabled && /^\d+T$/.test(String(resolution)) && count == null) {
-          setTimeout(() => onError?.("지원하지 않는 틱봉 주기입니다."), 0);
+        const local = localResolution(symbolInfo, resolution);
+        if (!local) return originalGetBars(symbolInfo, resolution, periodParams, onResult, onError);
+        const { unit, size } = local;
+        if (size == null) {
+          setTimeout(() => onError?.(unit === "T" ? "지원하지 않는 틱봉 주기입니다." : "지원하지 않는 초봉 주기입니다."), 0);
           return;
         }
-        if (seconds == null && count == null) return originalGetBars(symbolInfo, resolution, periodParams, onResult, onError);
-        // Deliberately do not call Toss's original getBars here. This is the
-        // invariant that prevents historical candle API requests for seconds/ticks.
-        scanLoadedTrades();
-        const bucket = getBucket(symbolCode(symbolInfo));
-        let bars = count != null ? cachedAggregateTickBars(bucket, symbolInfo, count).bars : cachedAggregateSeconds(bucket, symbolInfo, seconds);
+        const code = symbolCode(symbolInfo);
         const from = finiteNumber(periodParams?.from);
         const to = finiteNumber(periodParams?.to);
-        if (to != null) bars = bars.filter((bar) => bar.time < 1_000 * to);
-        const countBack = finiteNumber(periodParams?.countBack);
-        if (countBack != null && countBack > 0) bars = bars.slice(-Math.floor(countBack));
-        else if (from != null) bars = bars.filter((bar) => bar.time >= 1_000 * from);
-        bars = bars.map((bar) => ({ ...bar }));
-        setTimeout(
-          () =>
-            onResult(bars, {
-              noData: 0 === bars.length,
-            }),
-          0,
-        );
+        const countBack = Math.floor(finiteNumber(periodParams?.countBack) ?? 0);
+        if (code === resolutions.currentInstrumentCode()) scanLoadedTrades();
+        // Register secondary symbols for worker updates, without evicting an
+        // existing chart's data for an empty historical lookup.
+        getBucket(code, true);
+        // Take the snapshot at delivery time so trades received while this callback
+        // was pending do not fall between history and subscribeBars.
+        setTimeout(() => {
+          if (!trades.hasBucket(code)) return onResult([], { noData: true });
+          const bucket = getBucket(code);
+          const bars = unit === "T"
+            ? cachedAggregateTickBars(bucket, symbolInfo, size).bars
+            : cachedAggregateSeconds(bucket, symbolInfo, size);
+          const end = to == null ? bars.length : firstBarAtOrAfter(bars, 1000 * to);
+          const start = countBack > 0 ? Math.max(0, end - countBack) : from == null ? 0 : firstBarAtOrAfter(bars, 1000 * from);
+          const result = [];
+          for (let index = start; index < end; index++) result.push({ ...bars[index] });
+          onResult(result, { noData: result.length === 0 });
+        }, 0);
       };
+
+    const subscriptions = new Map();
+    overrides.unsubscribeBars = (listenerGuid) => {
+      const unsubscribe = subscriptions.get(listenerGuid);
+      subscriptions.delete(listenerGuid);
+      return unsubscribe ? unsubscribe() : originalUnsubscribeBars?.(listenerGuid);
+    };
     if (originalSubscribeBars)
       overrides.subscribeBars = (symbolInfo, resolution, onRealtime, listenerGuid, onResetCache) => {
-        customSubscriptions.get(listenerGuid)?.();
-        customSubscriptions.delete(listenerGuid);
-        const seconds = secondsEnabled ? isSecondsResolution(resolution) : null;
-        const count = ticksEnabled ? isTickResolution(resolution) : null;
-        if (count != null) return subscribeTickBars(symbolInfo, count, onRealtime, listenerGuid, onResetCache);
-        if (ticksEnabled && /^\d+T$/.test(String(resolution))) return;
-        if (null == seconds) return originalSubscribeBars(symbolInfo, resolution, onRealtime, listenerGuid, onResetCache);
-        return subscribeSecondsBars(symbolInfo, seconds, onRealtime, listenerGuid);
+        if (subscriptions.has(listenerGuid)) overrides.unsubscribeBars(listenerGuid);
+        const local = localResolution(symbolInfo, resolution);
+        if (!local) {
+          const result = originalSubscribeBars(symbolInfo, resolution, onRealtime, listenerGuid, onResetCache);
+          subscriptions.set(listenerGuid, () => originalUnsubscribeBars?.(listenerGuid));
+          return result;
+        }
+        const unsubscribe = local.size == null ? () => {} : subscribeLocalBars(symbolInfo, local, onRealtime, onResetCache);
+        subscriptions.set(listenerGuid, unsubscribe);
       };
-    overrides.unsubscribeBars = (listenerGuid) => {
-      const unsubscribe = customSubscriptions.get(listenerGuid);
-      if (unsubscribe) {
-        unsubscribe();
-        customSubscriptions.delete(listenerGuid);
-        return;
+
+    // Proxy invariants forbid replacing non-configurable read-only methods.
+    // Only those feeds need a separate target. Never modify their descriptors.
+    const descriptors = Object.getOwnPropertyDescriptors(datafeed);
+    let locked = false;
+    for (const key of Reflect.ownKeys(descriptors)) {
+      const descriptor = descriptors[key];
+      if (!descriptor.configurable && !descriptor.writable) {
+        descriptor.configurable = true;
+        locked = true;
       }
-      return originalUnsubscribeBars?.(listenerGuid);
-    };
-    const proxy = new Proxy(datafeed, {
-      get(target, property) {
+    }
+    const target = locked ? Object.create(Object.getPrototypeOf(datafeed), descriptors) : datafeed;
+    const proxy = new Proxy(target, {
+      get(_, property) {
         if (Object.prototype.hasOwnProperty.call(overrides, property)) return overrides[property];
-        const value = Reflect.get(target, property, target);
-        return typeof value === "function" ? value.bind(target) : value;
+        const value = Reflect.get(datafeed, property, datafeed);
+        return typeof value === "function" ? value.bind(datafeed) : value;
       },
+      set: (_, property, value) => Reflect.set(datafeed, property, value, datafeed),
     });
     wrappedDatafeeds.set(datafeed, proxy);
+    wrappedDatafeeds.set(proxy, proxy);
     state.datafeedsPatched += 1;
     return proxy;
   }

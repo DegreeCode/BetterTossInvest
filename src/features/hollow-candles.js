@@ -8,17 +8,17 @@ function installHollowCandles(moduleState) {
     // drawBody=true여도 상승봉은 TradingView의 isBarHollow 규칙에 따라 비워진다.
     // 일반 캔들/하이킨아시의 drawBody 및 사용자가 고른 색상은 보존한다.
     let rewritten = source.replace(
-      /\bhollowCandleStyle\s*:\s*\{[^{}]*\}|\[\s*[A-Za-z_$][\w$]*\.HollowCandle\s*,\s*\{[^{}]*\}\s*\]/g,
-      (style) => style.replace(/\bdrawBody\s*:\s*(?:!1|false)(?=\s*[,}])/g, "drawBody:!0"),
+      /[{,]\s*["']?hollowCandleStyle["']?\s*:\s*\{[^{}]*\}|\[\s*[A-Za-z_$][\w$]*\.HollowCandle\s*,\s*\{[^{}]*\}\s*\]/g,
+      (style) => style.replace(/([{,]\s*["']?drawBody["']?\s*:\s*)(?:!1|false)(?=\s*[,}])/g, "$1true"),
     );
     rewritten = rewritten.replace(
       /(\[\s*[A-Za-z_$][\w$]*\.HollowCandle\s*\]\s*:\s*)(["'])투명\s*캔들\2/g,
-      '$1"할로우 캔들"',
+      '$1$2할로우 캔들$2',
     );
     // 새 차트 UI는 숫자 키 대신 value/label 목록을 사용한다.
     rewritten = rewritten.replace(
-      /(\bvalue\s*:\s*["']hollowCandles["']\s*,\s*label\s*:\s*)(["'])투명\s*캔들\2/g,
-      '$1"할로우 캔들"',
+      /([{,]\s*["']?value["']?\s*:\s*["']hollowCandles["']\s*,\s*["']?label["']?\s*:\s*)(["'])투명\s*캔들\2/g,
+      '$1$2할로우 캔들$2',
     );
     return rewritten;
   }, state, "할로우 캔들"));

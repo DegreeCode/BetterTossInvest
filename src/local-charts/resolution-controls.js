@@ -5,15 +5,27 @@ function installLocalResolutionControls(state, resolutions) {
   // 토스의 실제 Button/Dropdown 컴포넌트와 주기 변경 콜백을 사용한다.
   const resolutionUiPath = "window.__TOSS_INTEGRATED__.localCharts.resolutionUi";
   const controlTypes = new WeakMap();
+  const secondPresets = secondsEnabled ? SECOND_PRESETS.map((value) => `${value}S`) : [];
+  const supportedLists = new WeakMap();
   state.nativeControlModules = [];
   state.uiMode = "native-separate";
   state.resolutionUi = {
     withSeconds(list) {
       return [...new Set([
         ...(supportsTickBars() ? TICK_RESOLUTIONS : []),
-        ...(secondsEnabled ? SECOND_PRESETS.map((seconds) => `${seconds}S`) : []),
+        ...secondPresets,
         ...list,
       ])];
+    },
+    supported(list) {
+      // The same webpack module survives navigation between stocks and indices.
+      if (!Array.isArray(list)) return list;
+      const ticks = supportsTickBars();
+      const cached = supportedLists.get(list);
+      if (cached?.ticks === ticks) return cached.values;
+      const values = this.withSeconds(list);
+      supportedLists.set(list, { ticks, values });
+      return values;
     },
     label(resolution) {
       const seconds = isSecondsResolution(resolution), count = isTickResolution(resolution);
@@ -29,11 +41,10 @@ function installLocalResolutionControls(state, resolutions) {
       if (!dropdowns) buttons.set(Button, dropdowns = new WeakMap());
       let Control = dropdowns.get(Dropdown);
       if (!Control) {
-        Control = function LocalResolutionControl({ kind, values, resolution, onSelect, legacy }) {
+        Control = function LocalResolutionControl({ kind, values, resolution, onSelect, legacy, storageKey }) {
           const element = React.createElement;
           const selected = kind === "seconds" ? isSecondsResolution(resolution) != null : isTickResolution(resolution) != null;
           const unit = kind === "seconds" ? "초봉" : "틱봉";
-          const storageKey = `${SETTINGS_KEY}:last:${kind}:${location.pathname}`;
           const [open, setOpen] = React.useState(false);
           const [last, setLast] = React.useState(() => {
             try {
@@ -95,9 +106,13 @@ function installLocalResolutionControls(state, resolutions) {
         };
         dropdowns.set(Dropdown, Control);
       }
+      const control = (kind, values) => {
+        const storageKey = `${SETTINGS_KEY}:last:${kind}:${location.pathname}`;
+        return React.createElement(Control, { ...props, key: storageKey, kind, values, storageKey });
+      };
       return React.createElement(React.Fragment, null,
-        supportsTickBars() ? React.createElement(Control, { ...props, key: "ticks", kind: "ticks", values: TICK_RESOLUTIONS }) : null,
-        secondsEnabled ? React.createElement(Control, { ...props, key: "seconds", kind: "seconds", values: SECOND_PRESETS.map((value) => `${value}S`) }) : null,
+        supportsTickBars() ? control("ticks", TICK_RESOLUTIONS) : null,
+        secondsEnabled ? control("seconds", secondPresets) : null,
       );
     },
   };
@@ -105,17 +120,16 @@ function installLocalResolutionControls(state, resolutions) {
   runtime.webpackHub.transformFactories((factory, moduleId) => {
     const replacement = rewriteFactory(factory, moduleId, (source) => {
       // 지원 주기 검증에는 초/틱을 추가하되 분봉 버튼의 목록과 마지막 분봉 값은 보존한다.
-      if (/\bbB:\(\)=>/.test(source) && /\baK:\(\)=>/.test(source) && /\bLq:\(\)=>/.test(source)) {
-        return source.replace(
-          /(\b[A-Za-z_$][\w$]*=)(\[\.\.\.[A-Za-z_$][\w$]*,\.\.\.[A-Za-z_$][\w$]*\])(?=,)/,
-          `$1${resolutionUiPath}.withSeconds($2)`,
-        );
+      if (/\bbB:\(\)=>/.test(source) && /\bLq:\(\)=>/.test(source)) {
+        const getter = source.match(/\baK:\(\)=>([A-Za-z_$][\w$]*)(?=[,}])/);
+        if (!getter || !source.includes(`${getter[1]}=[...`)) return null;
+        return source.replace(getter[0], () => `aK:()=>${resolutionUiPath}.supported(${getter[1]})`);
       }
       const isV2 = source.includes('"data-chart-v2-resolution-controls"');
       const isLegacyMain = source.includes('"data-parent-name":"Resolutions"') && source.includes(".resolutions");
       if (isV2 || isLegacyMain) {
         const marker = isV2 ? source.indexOf('"data-chart-v2-resolution-controls"') : source.indexOf('className:');
-        const regionStart = isV2 ? source.lastIndexOf("function ", marker) : 0;
+        const regionStart = isV2 ? Math.max(0, source.lastIndexOf("function ", marker)) : 0;
         const region = source.slice(regionStart);
         const react = region.match(/\(0,([A-Za-z_$][\w$]*)\.useState\)/)?.[1];
         const outside = region.match(/\(0,([A-Za-z_$][\w$]*)\.j\)\(/)?.[1];

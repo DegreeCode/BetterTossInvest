@@ -1,16 +1,19 @@
 function installLegacyTickCompatibility(state, { ticksEnabled, isTickResolution }) {
   const legacyTickCompatibility = state.legacyTickCompatibility = { patchedModules: [], resolutionModules: [], lastError: null };
-  const patchedTickWindows = new WeakSet();
+  const patchedDocuments = new WeakSet();
   state.patchTickRuntime = (frameWindow) => {
-    if (!ticksEnabled || !frameWindow || patchedTickWindows.has(frameWindow)) return;
+    if (!ticksEnabled || !frameWindow) return;
+    // An iframe keeps its WindowProxy when navigation replaces its runtime.
+    const frameDocument = frameWindow.document ?? frameWindow;
+    if (patchedDocuments.has(frameDocument)) return;
     const patchedFactories = new WeakMap();
     const transformChunk = (chunk) => {
       for (const [id, factory] of Object.entries(chunk?.[1] ?? {})) {
         if (typeof factory !== "function") continue;
-        const source = readFactorySource(factory) ?? "";
-        if (!source.includes("findSuitableResolutionToBuildFrom") || !/\.multiplier\(\)>1/.test(source)) continue;
         let replacement = patchedFactories.get(factory);
         if (!replacement) {
+          const source = readFactorySource(factory) ?? "";
+          if (!source.includes("findSuitableResolutionToBuildFrom") || !/\.multiplier\(\)\s*>\s*1\b/.test(source)) continue;
           replacement = function (module, exports, require) {
             const interceptedRequire = new Proxy(require, {
               get(target, key) {
@@ -39,36 +42,13 @@ function installLegacyTickCompatibility(state, { ticksEnabled, isTickResolution 
             return factory.call(this, module, exports, interceptedRequire);
           };
           patchedFactories.set(factory, replacement);
-          if (!legacyTickCompatibility.resolutionModules.includes(id)) legacyTickCompatibility.resolutionModules.push(id);
         }
-        chunk[1][id] = replacement;
+        if (Reflect.set(chunk[1], id, replacement) && !legacyTickCompatibility.resolutionModules.includes(id))
+          legacyTickCompatibility.resolutionModules.push(id);
       }
     };
-    const hookedArrays = new WeakSet();
-    const install = (candidate) => {
-      const chunks = Array.isArray(candidate) ? candidate : [];
-      if (hookedArrays.has(chunks)) return chunks;
-      for (const chunk of chunks) transformChunk(chunk);
-      let downstream = chunks.push, insidePush = false;
-      const push = function (...payloads) {
-        if (insidePush) return Array.prototype.push.apply(chunks, payloads);
-        for (const payload of payloads) transformChunk(payload);
-        insidePush = true;
-        try { return downstream.apply(chunks, payloads); }
-        finally { insidePush = false; }
-      };
-      Object.defineProperty(chunks, "push", {
-        configurable: true, get: () => push,
-        set: (next) => { if (typeof next === "function" && next !== push) downstream = next; },
-      });
-      hookedArrays.add(chunks);
-      return chunks;
-    };
-    let chunks = install(frameWindow.webpackChunktradingview);
-    Object.defineProperty(frameWindow, "webpackChunktradingview", {
-      configurable: true, get: () => chunks, set: (next) => { chunks = install(next); },
-    });
-    patchedTickWindows.add(frameWindow);
+    watchWebpackChunks(frameWindow, "webpackChunktradingview", transformChunk);
+    patchedDocuments.add(frameDocument);
   };
   if (ticksEnabled) runtime.webpackHub.transformFactories((factory, id) => rewriteFactory(factory, id, (source) => {
     if (!source.includes("TT v27.") || !source.includes("_render(") || !source.includes('<meta charset="utf-8">')) return null;

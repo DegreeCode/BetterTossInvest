@@ -31,8 +31,8 @@ const sources = [
 ];
 
 export function readVersion(metadata) {
-  const versions = [...metadata.matchAll(/^\/\/\s+@version\s+(\S+)\s*$/gm)];
-  const version = versions[0]?.[1];
+  const versions = [...metadata.matchAll(/^[ \t]*\/\/[ \t]+@version(?=[ \t]|$)(.*)$/gm)];
+  const version = versions[0]?.[1].trim();
   if (versions.length !== 1 || !/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(version ?? "")) {
     throw new Error("src/metadata.txt must contain one @version in MAJOR.MINOR.PATCH format.");
   }

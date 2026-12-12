@@ -17,13 +17,13 @@ function installFastRealtime(moduleState) {
       source.includes("lastMessage") &&
       source.includes("globalTimer") &&
       source.includes("getIsConnected") &&
-      /\.d\([^,]+,\{\s*[A-Za-z_$][\w$]*:\(\)=>[A-Za-z_$][\w$]*\s*\}\)/.test(source)
+      /\.d\([^,]+,\s*\{\s*[A-Za-z_$][\w$]*\s*:\s*\(\s*\)\s*=>\s*[A-Za-z_$][\w$]*\s*(?:,\s*)?\}\s*\)/.test(source)
     );
   }
   state.patchedModules = [];
   state.adjustOptions = (options) => {
-    const requestedInterval = options?.throttleInterval ?? 200;
-    return ORIGINAL_BATCH_INTERVALS.has(requestedInterval)
+    const requestedInterval = options?.throttleInterval;
+    return requestedInterval === undefined || ORIGINAL_BATCH_INTERVALS.has(requestedInterval)
       ? { ...options, throttleInterval: FRAME_INTERVAL }
       : options;
   };
@@ -33,8 +33,8 @@ function installFastRealtime(moduleState) {
       // React.use/useContext, 오류 처리, 메시지 검증 및 구독 해제는 사이트 구현을 유지한다.
       // 구독 시 전달되는 배치 간격만 변경한다.
       return source.replace(
-        /\bsubscribe:\(\s*([A-Za-z_$][\w$]*)\s*,\s*([A-Za-z_$][\w$]*)\s*,\s*([A-Za-z_$][\w$]*)\s*\)=>\{/g,
-        (match, _destination, _callback, options) =>
+        /[{,]\s*["']?subscribe["']?\s*:\s*\(\s*[A-Za-z_$][\w$]*\s*,\s*[A-Za-z_$][\w$]*\s*,\s*([A-Za-z_$][\w$]*)\s*(?:=\s*\{\s*\}\s*)?\)\s*=>\s*\{/g,
+        (match, options) =>
           `${match}${options}=window.__TOSS_INTEGRATED__.modules.noWait.adjustOptions(${options});`,
       );
     }, state, "실시간 시세");

@@ -2,7 +2,7 @@ function wantsKrw(symbolInfo) {
   return "KRW" === String(symbolInfo?.currency_code ?? symbolInfo?.currencyCode ?? "").toUpperCase();
 }
 function tickPrice(tick, useKrw) {
-  return finiteNumber(useKrw ? (tick.priceKrw ?? tick.priceUsd) : (tick.priceUsd ?? tick.priceKrw));
+  return finiteNumber(useKrw ? tick.priceKrw : tick.priceUsd) ?? finiteNumber(useKrw ? tick.priceUsd : tick.priceKrw);
 }
 
 function createBar(time, price, volume) {
@@ -35,23 +35,39 @@ function aggregateSeconds(ticks, useKrw, seconds) {
   return bars;
 }
 
+function cacheAggregate(bucket, key, result) {
+  if (!bucket.ticks.length) return;
+  // An idle market can go hours without a tick to clear these snapshots.
+  // Allow a full set of bars per currency and cap small or empty histories too.
+  const cache = bucket.aggregateCache;
+  let size = result.bars.length;
+  for (const entry of cache.values()) size += entry.bars.length;
+  for (const [oldKey, entry] of cache) {
+    if (cache.size < 16 && size <= 2 * bucket.ticks.length) break;
+    size -= entry.bars.length;
+    cache.delete(oldKey);
+  }
+  cache.set(key, result);
+}
+
 function cachedAggregateSeconds(bucket, symbolInfo, seconds) {
   const useKrw = wantsKrw(symbolInfo);
   const cacheKey = `seconds:${seconds}:${useKrw ? "krw" : "native"}`;
   const cached = bucket.aggregateCache.get(cacheKey);
   if (cached?.version === bucket.version) return cached.bars;
   const bars = aggregateSeconds(bucket.ticks, useKrw, seconds);
-  bucket.aggregateCache.set(cacheKey, {
-    version: bucket.version,
-    bars,
-  });
+  cacheAggregate(bucket, cacheKey, { version: bucket.version, bars });
   return bars;
 }
 function tickBarTime(bucket, count, group, actualTime) {
   let anchors = bucket.tickTimeAnchors.get(count);
-  if (!anchors) bucket.tickTimeAnchors.set(count, anchors = new Map());
-  if (!anchors.has(group)) anchors.set(group, Math.max(actualTime, (anchors.get(group - 1) ?? -Infinity) + 1));
-  return anchors.get(group);
+  if (!anchors) bucket.tickTimeAnchors.set(count, anchors = { before: -Infinity });
+  // History visits group opens in order. Live subscribers may ask for the
+  // same open more than once. Neither path needs a Map entry per candle.
+  if (group === Math.ceil(bucket.tradeOffset / count)) anchors.time = Math.max(actualTime, anchors.before + 1);
+  else if (group !== anchors.group) anchors.time = Math.max(actualTime, anchors.time + 1);
+  anchors.group = group;
+  return anchors.time;
 }
 function cachedAggregateTickBars(bucket, symbolInfo, count) {
   const useKrw = wantsKrw(symbolInfo);
@@ -79,6 +95,6 @@ function cachedAggregateTickBars(bucket, symbolInfo, count) {
     lastCount = position + 1;
   }
   const result = { bars, lastCount, ordinal, version: bucket.version };
-  bucket.aggregateCache.set(key, result);
+  cacheAggregate(bucket, key, result);
   return result;
 }

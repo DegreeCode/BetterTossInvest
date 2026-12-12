@@ -6,8 +6,10 @@ function installNativeSettingsTab({ shadow, open, close }) {
   const panel = shadow.getElementById("panel");
   const panelHeader = panel?.querySelector(":scope > header");
   let frame = null;
+  let observedModal = null;
   let activeModal = null;
   let activeTab = null;
+  let positionedColumn = null;
   let titleRecord = null;
   let nativeStateRecords = [];
   if (!document.getElementById("bti-native-tab-state-style")) {
@@ -24,7 +26,9 @@ function installNativeSettingsTab({ shadow, open, close }) {
     `;
     (document.head ?? document.documentElement).appendChild(stateStyle);
   }
-  if ((gear && (gear.hidden = true), panelHeader && (panelHeader.hidden = true), backdrop && panel)) {
+  if (gear) gear.hidden = true;
+  if (panelHeader) panelHeader.hidden = true;
+  if (backdrop && panel) {
     Object.assign(backdrop.style, {
       inset: "auto",
       right: "auto",
@@ -53,7 +57,9 @@ function installNativeSettingsTab({ shadow, open, close }) {
       #panel input[type="checkbox"]::after{content:"";position:absolute;left:3px;top:3px;width:18px;height:18px;border-radius:50%;background:#fff;box-shadow:0 1px 3px #0003;transition:transform .15s ease}
       #panel input[type="checkbox"]:checked{background:#3182f6}
       #panel input[type="checkbox"]:checked::after{transform:translateX(16px)}
-      #panel .actions{box-sizing:border-box;min-height:62px;align-items:center;padding:10px 24px!important}
+      #panel .actions{box-sizing:border-box;min-height:62px;align-items:center;flex-wrap:wrap;padding:10px 24px!important}
+      #storage-error{flex-basis:100%;color:#ef4444}
+      #storage-error:empty{display:none}
       #panel .actions button{box-sizing:border-box;width:auto;height:40px;min-height:40px;padding:0 14px!important;border-radius:10px!important;font-family:inherit!important;font-size:14px!important;line-height:20px!important;font-weight:600}
     `;
     shadow.appendChild(themeStyle);
@@ -78,6 +84,11 @@ function installNativeSettingsTab({ shadow, open, close }) {
     }
     return modal;
   }
+  function restoreColumnPosition() {
+    if (positionedColumn?.column.style.position === "relative")
+      positionedColumn.column.style.position = positionedColumn.position;
+    positionedColumn = null;
+  }
   function positionPanel(modal, column) {
     if (!backdrop || !panel) return;
     const modalRect = modal.getBoundingClientRect();
@@ -85,7 +96,11 @@ function installNativeSettingsTab({ shadow, open, close }) {
     const headerHeight = columnRect.top <= modalRect.top + 8 && columnRect.height > modalRect.height - 90 ? 64 : 0;
     const left = column === modal ? Math.min(200, 0.3 * modalRect.width) : 0;
     const width = column === modal ? modalRect.width - left : columnRect.width;
-    if ("static" === getComputedStyle(column).position) column.style.position = "relative";
+    if (positionedColumn && positionedColumn.column !== column) restoreColumnPosition();
+    if (getComputedStyle(column).position === "static") {
+      positionedColumn = { column, position: column.style.position };
+      column.style.position = "relative";
+    }
     if (shadow.host.parentElement !== column) column.appendChild(shadow.host);
     Object.assign(shadow.host.style, {
       position: "absolute",
@@ -153,12 +168,19 @@ function installNativeSettingsTab({ shadow, open, close }) {
     }
   }
   function hideCustomPanel() {
+    if (activeTab?.isConnected && shadow.activeElement) activeTab.focus({ preventScroll: true });
     close();
     if (activeTab) setTabSelected(activeTab, false);
+    activeModal = null;
+    activeTab = null;
     restoreNativeSelection();
-    if (titleRecord?.node?.isConnected && "BetterTossInvest" === directText(titleRecord.node))
+    if (titleRecord && "BetterTossInvest" === directText(titleRecord.node))
       titleRecord.node.textContent = titleRecord.text;
     titleRecord = null;
+    // 숨긴 배경 뒤에도 호스트 자체가 클릭을 가로채지 않도록 원래 위치와 크기로 되돌린다.
+    shadow.host.removeAttribute("style");
+    if (shadow.host.parentElement !== document.documentElement) document.documentElement.appendChild(shadow.host);
+    restoreColumnPosition();
   }
   function installIntoModal(modal) {
     const aside = modal.querySelector("aside");
@@ -203,6 +225,8 @@ function installNativeSettingsTab({ shadow, open, close }) {
       tab.addEventListener("click", (event) => {
         event.preventDefault();
         event.stopPropagation();
+        if (activeTab === tab) return panel.focus({ preventScroll: true });
+        if (activeTab) hideCustomPanel();
         (function (modal, aside, tab) {
           const column = findRightColumn(modal, aside);
           const title = (function (column, modal) {
@@ -211,10 +235,10 @@ function installNativeSettingsTab({ shadow, open, close }) {
             return (
               [...column.querySelectorAll("*")]
                 .filter((candidate) => {
+                  if (!known.has(directText(candidate))) return false;
                   const rect = candidate.getBoundingClientRect();
                   const isInContentColumn = column !== modal || rect.left >= modalRect.left + Math.min(180, 0.26 * modalRect.width);
                   return (
-                    known.has(directText(candidate)) &&
                     isInContentColumn &&
                     rect.width > 0 &&
                     rect.height > 0 &&
@@ -272,57 +296,67 @@ function installNativeSettingsTab({ shadow, open, close }) {
         "click",
         (event) => {
           const item = event.target instanceof Element ? event.target.closest(ITEM_SELECTOR) : null;
-          if (item && !item.hasAttribute("data-bti-native-tab")) hideCustomPanel();
+          if (activeTab && item && !item.hasAttribute("data-bti-native-tab")) hideCustomPanel();
         },
         true,
       );
     }
     return tab;
   }
-  function scan() {
-    frame = null;
-    const modal = document.querySelector(MODAL_SELECTOR);
-    if (!modal)
-      return (
-        activeModal && hideCustomPanel(),
-        shadow.host.isConnected || (shadow.host.removeAttribute("style"), document.documentElement.appendChild(shadow.host)),
-        (activeModal = null),
-        void (activeTab = null)
-      );
-    const tab = installIntoModal(modal);
-    if (tab && activeModal === modal && !backdrop.hidden) {
-      activeTab = tab;
-      positionPanel(modal, findRightColumn(modal, modal.querySelector("aside")));
+  function syncModal() {
+    observedModal = document.querySelector(MODAL_SELECTOR);
+    const tab = observedModal && installIntoModal(observedModal);
+    if (activeTab) {
+      if (activeModal !== observedModal || activeTab !== tab) hideCustomPanel();
+      else positionPanel(activeModal, findRightColumn(activeModal, activeModal.querySelector("aside")));
     }
+    return tab;
   }
   function scheduleScan() {
-    if (null == frame) frame = requestAnimationFrame(scan);
+    if (frame === null) frame = requestAnimationFrame(() => {
+      frame = null;
+      syncModal();
+    });
   }
-  new MutationObserver(scheduleScan).observe(document.documentElement, {
+  // 시세 표 등 모달 밖의 갱신마다 전체 문서 검색과 패널 레이아웃을 반복하지 않는다.
+  new MutationObserver((records) => {
+    if (frame !== null) return;
+    if (observedModal) {
+      if (!observedModal.isConnected || records.some(({ target }) => observedModal.contains(target))) scheduleScan();
+      return;
+    }
+    for (const record of records) {
+      if (record.type === "attributes" && record.target.matches(MODAL_SELECTOR)) return scheduleScan();
+      for (const node of record.addedNodes) {
+        if (node.nodeType !== 1) continue;
+        if (node.matches(MODAL_SELECTOR) || (node.firstElementChild && node.querySelector(MODAL_SELECTOR))) return scheduleScan();
+      }
+    }
+  }).observe(document.documentElement, {
     childList: true,
     subtree: true,
+    attributeFilter: ["data-overlay-name", "data-section-name"],
   });
   window.addEventListener("resize", scheduleScan, {
     passive: true,
   });
   scheduleScan();
   runtime.openSettings = async () => {
-    let modal = document.querySelector(MODAL_SELECTOR);
-    if (!modal) {
+    let tab = syncModal();
+    if (!observedModal) {
       const trigger = document.querySelector(
         '[data-content-value="설정"][data-clickable="true"],button[aria-label="설정"],button[title="설정"]',
       );
       trigger?.click();
-      for (let attempt = 0; attempt < 40 && !modal; attempt += 1) {
-        await new Promise((resolve) => setTimeout(resolve, 50));
-        modal = document.querySelector(MODAL_SELECTOR);
-      }
     }
-    if (!modal) return false;
-    const tab = installIntoModal(modal);
+    for (let attempt = 0; attempt < 40 && !tab; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      tab = syncModal();
+    }
     tab?.click();
     return !!tab;
   };
+  return hideCustomPanel;
 }
 function mountSettings() {
   if (!document.documentElement || document.getElementById("toss-integrated-settings-host")) return;
@@ -337,10 +371,10 @@ function mountSettings() {
     </style>
     <button id="gear" title="BetterTossInvest 설정" aria-label="BetterTossInvest 설정">⚙</button>
     <div id="backdrop" hidden>
-      <section id="panel" role="dialog" aria-modal="true" aria-labelledby="title">
+      <section id="panel" tabindex="-1" role="dialog" aria-modal="true" aria-labelledby="title">
         <header><h2 id="title">BetterTossInvest 설정</h2><p>저장하면 페이지를 새로고침한 뒤 적용됩니다.</p></header>
         <div class="content" id="content"></div>
-        <div class="actions"><button class="danger" id="reset">기본값으로 초기화</button><button class="secondary" id="cancel">취소</button><button class="primary" id="save">저장하고 새로고침</button></div>
+        <div class="actions"><span id="storage-error" role="alert"></span><button class="danger" id="reset">기본값으로 초기화</button><button class="secondary" id="cancel">취소</button><button class="primary" id="save">저장하고 새로고침</button></div>
       </section>
     </div>`;
   const content = shadow.getElementById("content");
@@ -407,9 +441,7 @@ function mountSettings() {
     input.setAttribute("aria-label", description ? `${label}. ${description}` : label);
     caption.htmlFor = input.id;
     for (const [key, value] of Object.entries(attributes)) input.setAttribute(key, value);
-    const current = ((object, path) => path.split(".").reduce((value, key) => value?.[key], object))(settings, path);
-    if ("checkbox" === type) input.checked = !!current;
-    else input.value = path.endsWith(".presets") ? current.join(", ") : String(current ?? "");
+    if (type === "number") input.required = true;
     controls.set(path, input);
     row.append(caption, input);
     group.appendChild(row);
@@ -505,23 +537,42 @@ function mountSettings() {
       ],
     ],
   ];
-  for (const [title, fields] of settingGroups) {
-    const group = fieldset(title);
-    for (const field of fields) addField(group, ...field);
-  }
   const backdrop = shadow.getElementById("backdrop");
   const panel = shadow.getElementById("panel");
+  const storageError = shadow.getElementById("storage-error");
+  const resetDraft = () => {
+    for (const [path, input] of controls) {
+      const current = path.split(".").reduce((value, key) => value[key], settings);
+      if (input.type === "checkbox") input.checked = current;
+      else {
+        input.setCustomValidity("");
+        input.value = Array.isArray(current) ? current.join(", ") : String(current);
+      }
+    }
+    storageError.textContent = "";
+  };
   const open = () => {
+    if (!controls.size) {
+      for (const [title, fields] of settingGroups) {
+        const group = fieldset(title);
+        for (const field of fields) addField(group, ...field);
+      }
+      resetDraft();
+    }
     backdrop.hidden = false;
+    panel.focus({ preventScroll: true });
   };
   const close = () => {
     hideTooltip();
     backdrop.hidden = true;
+    resetDraft();
   };
+  document.documentElement.append(host, tooltip);
+  const dismiss = installNativeSettingsTab({ shadow, open, close });
   shadow.getElementById("gear").addEventListener("click", open);
-  shadow.getElementById("cancel").addEventListener("click", close);
+  shadow.getElementById("cancel").addEventListener("click", dismiss);
   backdrop.addEventListener("click", (event) => {
-    if (event.target === backdrop) close();
+    if (event.target === backdrop) dismiss();
   });
   for (const eventName of ["pointerdown", "mousedown"]) panel.addEventListener(eventName, (event) => event.stopPropagation());
   panel.addEventListener("click", (event) => {
@@ -566,33 +617,40 @@ function mountSettings() {
     passive: true,
   });
   shadow.addEventListener("keydown", (event) => {
-    if ("Escape" === event.key) close();
+    if (event.key !== "Escape" || backdrop.hidden) return;
+    event.stopPropagation();
+    dismiss();
   });
-  shadow.getElementById("reset").addEventListener("click", () => {
-    localStorage.removeItem(SETTINGS_KEY);
+  function commit(next) {
+    const serialized = next && JSON.stringify(normalizeSettings(next));
+    try {
+      if (serialized) localStorage.setItem(SETTINGS_KEY, serialized);
+      else localStorage.removeItem(SETTINGS_KEY);
+    } catch {
+      storageError.textContent = "설정을 저장하지 못했습니다. 브라우저의 사이트 저장소 설정과 남은 용량을 확인해 주세요.";
+      return;
+    }
     location.reload();
-  });
+  }
+  shadow.getElementById("reset").addEventListener("click", () => commit(null));
   shadow.getElementById("save").addEventListener("click", () => {
     const next = structuredClone(settings);
+    for (const input of controls.values()) {
+      if (input.type === "number" && !input.reportValidity()) return;
+    }
     for (const [path, input] of controls) {
-      let value;
-      value =
-        "checkbox" === input.type
-          ? input.checked
-          : path.endsWith(".presets")
-            ? input.value.split(",").map((item) => Number(item.trim()))
-            : "number" === input.type
-              ? Number(input.value)
-              : input.value.trim();
+      let value = input.type === "checkbox" ? input.checked : input.value;
+      if (path.endsWith(".presets")) {
+        const max = path === "enableSec.presets"
+          ? 60
+          : Math.min(10_000, Number(controls.get("enableSec.maxTicksPerSymbol").value));
+        value = value.split(",").map((item) => item.trim()).filter(Boolean).map(Number);
+        const valid = value.length && value.every((count) => Number.isInteger(count) && count >= 1 && count <= max);
+        input.setCustomValidity(valid ? "" : `1~${max} 사이의 정수를 쉼표로 구분해 입력해 주세요.`);
+        if (!input.reportValidity()) return;
+      }
       setPath(next, path, value);
     }
-    localStorage.setItem(SETTINGS_KEY, JSON.stringify(normalizeSettings(next)));
-    location.reload();
-  });
-  document.documentElement.append(host, tooltip);
-  installNativeSettingsTab({
-    shadow,
-    open,
-    close,
+    commit(next);
   });
 }

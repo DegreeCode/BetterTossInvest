@@ -6,22 +6,39 @@ function createLocalResolutions() {
   const TICK_RESOLUTIONS = settings.enableTick.presets.map((count) => `${count}T`);
   const SECOND_MULTIPLIERS = Array.from({ length: 60 }, (_, index) => String(index + 1));
   const SECOND_RESOLUTIONS = SECOND_MULTIPLIERS.map((value) => `${value}S`);
+  const FUTURE = /^(?:INDEX:)?RFU\.(NQ|ES|RTY)C1$/i;
 
   let cachedInstrumentPathname = null;
   let cachedInstrumentCode = null;
-  function normalizeInstrumentCode(value) {
-    let code = String(value ?? "")
-      .trim()
-      .split(/[?#]/)[0];
-    try {
-      code = decodeURIComponent(code);
-    } catch {
-      // Keep the original code when a third-party symbol is not URI-encoded.
+  function unpackSymbol(value) {
+    if (value == null) return "";
+    let code = String(value).trim();
+    if (code.includes("%")) {
+      try { code = decodeURIComponent(code); } catch {}
     }
-    code = code.replace(/^INDEX:/i, "");
+    if (code.startsWith("={")) {
+      try {
+        const extended = JSON.parse(code.slice(1));
+        const symbol = extended.symbol ?? extended.ticker ?? extended.proName;
+        if (typeof symbol === "string") code = symbol;
+      } catch {}
+    }
+    return code.replace(/[?#].*$/, "").trim();
+  }
+  function normalizeInstrumentCode(value) {
+    // Common stock codes arrive on every worker message, already canonical.
+    if (typeof value === "string" && /^[A-Z]+\d+$/.test(value)) return value;
+    let code = unpackSymbol(value);
+    // TradingView can omit the domestic A prefix. Only infer it for a bare
+    // number if the active stock route confirms the exact same code.
+    const domestic = code.match(/^(?:(?:KRX|NXT):A?|A)(\d{6})$/i);
+    if (domestic) return `A${domestic[1]}`;
+    if (/^\d{6}$/.test(code) && location.pathname.match(/^\/stocks\/A(\d{6})(?:\/|$)/i)?.[1] === code)
+      return `A${code}`;
     // TradingView uppercases chart.symbol(), including the futures c1 suffix.
-    const future = code.match(/^RFU\.(NQ|ES|RTY)C1$/i);
+    const future = code.match(FUTURE);
     if (future) return `RFU.${future[1].toUpperCase()}c1`;
+    code = code.replace(/^INDEX:/i, "");
     return /^exchange-rate$/i.test(code) ? "EXCHANGE_RATE" : code;
   }
   function currentInstrumentCode() {
@@ -49,14 +66,18 @@ function createLocalResolutions() {
   function isFuturesInstrument(code) {
     // Toss exposes these futures through /indices and resolves their type as
     // "index", but their socket messages carry volume and cumulativeVolume.
-    return /^RFU\.(?:NQ|ES|RTY)c1$/i.test(normalizeInstrumentCode(code));
+    return FUTURE.test(unpackSymbol(code));
   }
   function supportsTickBars(symbolInfo) {
-    return ticksEnabled && (isFuturesInstrument(symbolCode(symbolInfo)) ||
-      (!/^\/indices\//.test(location.pathname) && symbolInfo?.type !== "index"));
+    if (!ticksEnabled) return false;
+    const ticker = unpackSymbol(symbolInfo?.ticker);
+    const name = unpackSymbol(symbolInfo?.name);
+    if (FUTURE.test(ticker || name || currentInstrumentCode())) return true;
+    return !/^\/indices\//.test(location.pathname) && !/^index$/i.test(symbolInfo?.type) &&
+      !/^INDEX:/i.test(ticker) && !/^INDEX:/i.test(name);
   }
   function symbolCode(symbolInfo) {
-    return normalizeInstrumentCode(symbolInfo?.ticker ?? symbolInfo?.name ?? currentInstrumentCode() ?? "");
+    return normalizeInstrumentCode(symbolInfo?.ticker) || normalizeInstrumentCode(symbolInfo?.name) || currentInstrumentCode() || "";
   }
 
   function patchResolutionList(list, symbolInfo) {

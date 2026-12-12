@@ -7,24 +7,30 @@ function installMidQuote() {
   const ORDER_ROW_ATTRIBUTE = "data-bti-mid-order-row";
   const STYLE_ID = "better-toss-mid-quote-style";
   const ALL_ENHANCEMENT_SELECTOR = `[${VOLUME_ATTRIBUTE}], [data-bti-mid-info-hidden], [data-bti-mid-order-host], [data-bti-mid-order-center], [data-bti-mid-order-grid]`;
-  const VISIBLE_ENHANCEMENT_SELECTOR = `[${VOLUME_ATTRIBUTE}], [data-bti-mid-order-host], [data-bti-mid-info-hidden]`;
-  const OWN_NODE_SELECTOR = `[${VOLUME_ATTRIBUTE}], [data-bti-mid-order-host], [${ORDER_ROW_ATTRIBUTE}]`;
   const OWN_CONTAINER_SELECTOR = `[${VOLUME_ATTRIBUTE}], [data-bti-mid-order-host]`;
-  const SHOW_VOLUME = settings.midQuote.showVolume;
   const INSERT_INTO_ORDER_BOOK = settings.midQuote.insertIntoOrderBook;
   const ALWAYS_SHOW = settings.midQuote.alwaysShow;
   const HIDE_SIDE_INFO = settings.midQuote.hideSideInfo;
+  const SHOW_VOLUME = settings.midQuote.showVolume && !HIDE_SIDE_INFO;
+  const UPDATE_INFO = SHOW_VOLUME || HIDE_SIDE_INFO;
+  if (!INSERT_INTO_ORDER_BOOK && !UPDATE_INFO) return;
+  const INFO_SELECTOR = 'ul[data-list-name="QuotesInfoKr"]';
+  const WATCHED_LISTS = INSERT_INTO_ORDER_BOOK
+    ? [INFO_SELECTOR, 'ul[data-list-name="TradingStrengthKr"]', ...BOOK_LIST_PAIRS.flat().map((name) => `ul[data-list-name="${name}"]`)].join(", ")
+    : INFO_SELECTOR;
   const ROW_HEIGHT = settings.midQuote.compactRows ? 32 : 40;
   const numberFormat = new Intl.NumberFormat("ko-KR", {
     maximumFractionDigits: 4,
   });
   const bookByCode = new Map();
   const tradeByCode = new Map();
+  const observedInfoLists = new WeakSet();
   let renderFrame = 0;
   let resumeTimer = 0;
   let observer = null;
   let cachedDomesticPathname = null;
   let cachedDomesticCode = "";
+  let renderedCode = "";
   function normalizeCode(value) {
     const code = String(value ?? "")
       .trim()
@@ -35,20 +41,22 @@ function installMidQuote() {
     if (cachedDomesticPathname === location.pathname) return cachedDomesticCode;
     cachedDomesticPathname = location.pathname;
     const match = location.pathname.match(/^\/stocks\/([^/?#]+)\/order(?:\/|$)/i);
-    if (!match) {
-      cachedDomesticCode = "";
-      return cachedDomesticCode;
+    cachedDomesticCode = "";
+    if (match) {
+      try {
+        const routeCode = decodeURIComponent(match[1]).toUpperCase();
+        if (/^A[0-9A-Z]{6}$/.test(routeCode)) cachedDomesticCode = normalizeCode(routeCode);
+      } catch {
+        // 잘못 인코딩된 경로에서는 직전 종목의 호가를 지운다.
+      }
     }
-    const routeCode = decodeURIComponent(match[1]).toUpperCase();
-    cachedDomesticCode = /^A[0-9A-Z]{6}$/.test(routeCode) ? normalizeCode(routeCode) : "";
     return cachedDomesticCode;
   }
-  function finiteNumber(value) {
-    const number = Number(typeof value === "string" ? value.replaceAll(",", "") : value);
-    return Number.isFinite(number) ? number : null;
+  function quoteNumber(value) {
+    return finiteNumber(typeof value === "string" ? value.replaceAll(",", "") : value);
   }
   function nonNegativeInteger(value) {
-    const number = finiteNumber(value);
+    const number = quoteNumber(value);
     return null === number ? 0 : Math.max(0, Math.round(number));
   }
   function dominantVolume(row) {
@@ -86,84 +94,78 @@ function installMidQuote() {
       if (0 === element.children.length && "중간호가" === element.textContent.trim()) return element;
     return null;
   }
+  function nativePriceText(root, label) {
+    let text = "";
+    for (const node of root.childNodes) {
+      if (node === label || node.hasAttribute?.(VOLUME_ATTRIBUTE)) continue;
+      if (node instanceof Element) text += nativePriceText(node, label);
+      else if (node.nodeType === 3) text += node.textContent;
+    }
+    return text;
+  }
   function updateNativeInfo(rows) {
     const active = new Set();
-    const hiddenRows = new Set();
-    const infoRowGroups = [];
-    for (const list of document.querySelectorAll('ul[data-list-name="QuotesInfoKr"]')) {
-      const infoRows = [];
+    for (const list of document.querySelectorAll(INFO_SELECTOR)) {
+      // React가 가격 텍스트만 바꾸는 경우를 위해 기준정보 목록에만 문자 변경을 감시한다.
+      if (!observedInfoLists.has(list)) {
+        observer.observe(list, { characterData: true, subtree: true });
+        observedInfoLists.add(list);
+      }
+      const available = new Set(rows);
       for (const row of list.children) {
+        if (!HIDE_SIDE_INFO && !available.size) break;
         if (!(row instanceof HTMLElement)) continue;
         const label = labelElement(row);
-        if (label)
-          if (
-            (infoRows.push({
-              row,
-              label,
-            }),
-            HIDE_SIDE_INFO)
-          ) {
-            row.setAttribute("data-bti-mid-info-hidden", "");
-            hiddenRows.add(row);
-            const separator = row.previousElementSibling;
-            if (separator?.matches("hr")) {
-              separator.setAttribute("data-bti-mid-info-hidden", "");
-              hiddenRows.add(separator);
-            }
-          } else row.removeAttribute("data-bti-mid-info-hidden");
-      }
-      infoRowGroups.push(infoRows);
-    }
-    if (
-      (document.querySelectorAll("[data-bti-mid-info-hidden]").forEach((element) => {
-        if (!hiddenRows.has(element)) element.removeAttribute("data-bti-mid-info-hidden");
-      }),
-      SHOW_VOLUME && !HIDE_SIDE_INFO)
-    ) {
-      for (const infoRows of infoRowGroups) {
-        const unusedIndexes = new Set(rows.keys());
-        for (const { row, label } of infoRows) {
-          let valueRoot = row;
-          for (const child of row.children) if (!child.contains(label)) valueRoot = child;
-          const valueCopy = valueRoot.cloneNode(true);
-          valueCopy.querySelectorAll?.(`[${VOLUME_ATTRIBUTE}]`).forEach((element) => element.remove());
-          const nativePrice = finiteNumber(valueCopy.textContent);
-          const styleText = valueRoot.getAttribute?.("style") ?? "";
-          const hintedSide = styleText.includes("blue") ? "offer" : styleText.includes("red") ? "bid" : null;
-          let matchedIndex;
-          let priceMatch;
-          let fallbackIndex;
-          for (const index of unusedIndexes)
-            if (
-              (null == fallbackIndex && (fallbackIndex = index),
-              rows[index].price === nativePrice &&
-                (null == priceMatch && (priceMatch = index), !hintedSide || rows[index].side === hintedSide))
-            ) {
-              matchedIndex = index;
-              break;
-            }
-          if (null == matchedIndex) matchedIndex = priceMatch ?? fallbackIndex;
-          const data = rows[matchedIndex];
-          if (!data) continue;
-          unusedIndexes.delete(matchedIndex);
-          let volume = valueRoot.querySelector(`:scope > [${VOLUME_ATTRIBUTE}]`);
-          if (!volume) {
-            volume = document.createElement("span");
-            volume.setAttribute(VOLUME_ATTRIBUTE, "");
-            valueRoot.appendChild(volume);
-          }
-          const compactLabel = volumeLabel(data);
-          const fullLabel = volumeLabel(data, true);
-          if (volume.textContent !== compactLabel) volume.textContent = compactLabel;
-          if (volume.title !== fullLabel) volume.title = fullLabel;
-          if (volume.getAttribute("aria-label") !== fullLabel) volume.setAttribute("aria-label", fullLabel);
-          active.add(volume);
+        if (!label) continue;
+        if (HIDE_SIDE_INFO) {
+          active.add(row);
+          const separator = row.previousElementSibling;
+          if (separator?.matches("hr")) active.add(separator);
+          continue;
         }
+
+        let valueRoot = row;
+        for (const child of row.children)
+          if (!child.contains(label) && !child.hasAttribute(VOLUME_ATTRIBUTE)) valueRoot = child;
+        const text = nativePriceText(valueRoot, label).trim().replace(/^₩/, "").replace(/원$/, "");
+        const nativePrice = quoteNumber(text);
+        const style = valueRoot.getAttribute("style") ?? "";
+        const hint = style.includes("blue") ? "offer" : style.includes("red") ? "bid" : null;
+        // 한 시장의 수량이 없거나 화면이 늦게 갱신될 때 다른 가격에 수량을 붙이지 않는다.
+        let data;
+        for (const candidate of available) {
+          if (candidate.price !== nativePrice) continue;
+          data ??= candidate;
+          if (candidate.side === hint) {
+            data = candidate;
+            break;
+          }
+        }
+        if (!data) continue;
+        available.delete(data);
+        let volume = valueRoot.querySelector(`:scope > [${VOLUME_ATTRIBUTE}]`);
+        if (!volume) {
+          volume = document.createElement("span");
+          volume.setAttribute(VOLUME_ATTRIBUTE, "");
+          valueRoot.appendChild(volume);
+        }
+        const compactLabel = volumeLabel(data);
+        const fullLabel = volumeLabel(data, true);
+        if (volume.textContent !== compactLabel) volume.textContent = compactLabel;
+        if (volume.title !== fullLabel) volume.title = fullLabel;
+        if (volume.getAttribute("aria-label") !== fullLabel) volume.setAttribute("aria-label", fullLabel);
+        active.add(volume);
       }
-      document.querySelectorAll(`[${VOLUME_ATTRIBUTE}]`).forEach((element) => {
+    }
+    if (HIDE_SIDE_INFO) {
+      for (const element of active)
+        if (!element.hasAttribute("data-bti-mid-info-hidden")) element.setAttribute("data-bti-mid-info-hidden", "");
+      for (const element of document.querySelectorAll("[data-bti-mid-info-hidden]"))
+        if (!active.has(element)) element.removeAttribute("data-bti-mid-info-hidden");
+    } else {
+      for (const element of document.querySelectorAll(`[${VOLUME_ATTRIBUTE}]`))
         if (!active.has(element)) element.remove();
-      });
-    } else document.querySelectorAll(`[${VOLUME_ATTRIBUTE}]`).forEach((element) => element.remove());
+    }
   }
   function createVolumeCell() {
     const cell = document.createElement("span");
@@ -210,7 +212,7 @@ function installMidQuote() {
     const offerVolumes = Array.isArray(book?.midOfferVolumes) ? book.midOfferVolumes : [];
     const rows = [];
     for (let index = 0; index < Math.min(2, prices.length); index += 1) {
-      const price = finiteNumber(prices[index]);
+      const price = quoteNumber(prices[index]);
       const bidVolume = nonNegativeInteger(bidVolumes[index]);
       const offerVolume = nonNegativeInteger(offerVolumes[index]);
       if (!(null === price || price <= 0 || (!ALWAYS_SHOW && bidVolume === offerVolume)))
@@ -222,6 +224,7 @@ function installMidQuote() {
           side: bidVolume === offerVolume ? "neutral" : bidVolume > offerVolume ? "bid" : "offer",
         });
     }
+    if (!INSERT_INTO_ORDER_BOOK || !rows.length) return rows;
     let maxVolume = 1;
     for (const values of [book?.bidVolumes, book?.offerVolumes])
       if (Array.isArray(values)) for (const value of values) maxVolume = Math.max(maxVolume, nonNegativeInteger(value));
@@ -236,7 +239,7 @@ function installMidQuote() {
     const active = new Set();
     const activeCenters = new Set();
     const activeGrids = new Set();
-    if (!INSERT_INTO_ORDER_BOOK || 0 === rows.length) {
+    if (0 === rows.length) {
       cleanupOrderBook();
       return;
     }
@@ -246,7 +249,7 @@ function installMidQuote() {
         const center = sellList.nextElementSibling;
         const buyList = center?.nextElementSibling;
         if (!center || !buyList?.matches(`ul[data-list-name="${buyName}"]`)) continue;
-        center.setAttribute("data-bti-mid-order-center", "");
+        if (!center.hasAttribute("data-bti-mid-order-center")) center.setAttribute("data-bti-mid-order-center", "");
         activeCenters.add(center);
         const orderGrid = center.parentElement;
         const layoutRoot = orderGrid?.parentElement;
@@ -256,13 +259,14 @@ function installMidQuote() {
             (candidate) =>
               candidate !== orderGrid &&
               candidate instanceof HTMLElement &&
-              (candidate.querySelector('ul[data-list-name="QuotesInfoKr"]') ||
+              (candidate.querySelector(INFO_SELECTOR) ||
                 candidate.querySelector('ul[data-list-name="TradingStrengthKr"]')),
           );
         for (const grid of [orderGrid, sideGrid])
           if (grid) {
-            grid.setAttribute("data-bti-mid-order-grid", "");
-            grid.style.setProperty("--bti-mid-order-height", middleHeight);
+            if (!grid.hasAttribute("data-bti-mid-order-grid")) grid.setAttribute("data-bti-mid-order-grid", "");
+            if (grid.style.getPropertyValue("--bti-mid-order-height") !== middleHeight)
+              grid.style.setProperty("--bti-mid-order-height", middleHeight);
             activeGrids.add(grid);
           }
         let host = center.querySelector(":scope > [data-bti-mid-order-host]");
@@ -311,9 +315,9 @@ function installMidQuote() {
             [rightBar, "bid"],
           ]) {
             const visible = data.side === side;
-            bar.hidden = !visible;
-          if (!visible) continue;
-            bar.dataset.side = side;
+            if (bar.hidden !== !visible) bar.hidden = !visible;
+            if (!visible) continue;
+            if (bar.dataset.side !== side) bar.dataset.side = side;
             const width = `${data.volumePercent}%`;
             if (bar.style.width !== width) bar.style.width = width;
             if (bar.firstElementChild.textContent !== volumeText) bar.firstElementChild.textContent = volumeText;
@@ -328,49 +332,55 @@ function installMidQuote() {
   function render() {
     renderFrame = 0;
     const routeCode = currentDomesticCode();
-    const currentBook = bookByCode.get(routeCode);
     if (!routeCode) {
-      removeEnhancements();
+      if (renderedCode) removeEnhancements();
+      renderedCode = "";
       return;
     }
+    renderedCode = routeCode;
     ensureMidQuoteStyles();
-    if (!currentBook) {
-      removeEnhancements();
-      updateNativeInfo([]);
-      return;
-    }
-    const rows = buildMidQuoteRows(currentBook);
-    updateNativeInfo(rows);
+    const currentBook = bookByCode.get(routeCode);
+    const rows = currentBook ? buildMidQuoteRows(currentBook) : [];
+    if (UPDATE_INFO) updateNativeInfo(rows);
+    if (!INSERT_INTO_ORDER_BOOK) return;
     const trade = tradeByCode.get(routeCode);
     renderMidQuoteRows(
       rows,
-      trade?.currentPrice ?? finiteNumber(currentBook.currentPrice ?? currentBook.close),
-      trade?.basePrice ?? finiteNumber(currentBook.basePrice ?? currentBook.base),
+      trade?.currentPrice ?? quoteNumber(currentBook?.currentPrice ?? currentBook?.close),
+      trade?.basePrice ?? quoteNumber(currentBook?.basePrice ?? currentBook?.base),
     );
   }
   function scheduleRender() {
-    if (!renderFrame)
-      if (runtime.navigationWorkPaused()) {
-        if (!resumeTimer)
-          resumeTimer = window.setTimeout(() => {
-            resumeTimer = 0;
-            scheduleRender();
-          }, 300);
-      } else renderFrame = requestAnimationFrame(render);
-  }
-  function isEnhancementNode(node) {
-    return node instanceof Element && node.matches(OWN_NODE_SELECTOR);
+    if (!observer || renderFrame || resumeTimer) return;
+    if (!runtime.navigationWorkPaused()) {
+      renderFrame = requestAnimationFrame(render);
+      return;
+    }
+    resumeTimer = window.setTimeout(() => {
+      resumeTimer = 0;
+      scheduleRender();
+    }, 300);
   }
   function handlePageMutations(mutations) {
-    if (currentDomesticCode() || document.querySelector(VISIBLE_ENHANCEMENT_SELECTOR))
-      for (const mutation of mutations)
-        if (!(mutation.target instanceof Element && mutation.target.closest(OWN_CONTAINER_SELECTOR)))
-          for (const nodes of [mutation.addedNodes, mutation.removedNodes])
-            for (const node of nodes)
-              if (!isEnhancementNode(node)) {
-                scheduleRender();
-                return;
-              }
+    if (renderFrame || resumeTimer) return;
+    const code = currentDomesticCode();
+    if (code !== renderedCode) return scheduleRender();
+    if (!code) return;
+    for (const mutation of mutations) {
+      const target = mutation.target instanceof Element ? mutation.target : mutation.target.parentElement;
+      if (!target || target.closest(OWN_CONTAINER_SELECTOR)) continue;
+      const { addedNodes, removedNodes } = mutation;
+      if (!removedNodes.length && addedNodes.length === 1 && addedNodes[0].matches?.(OWN_CONTAINER_SELECTOR)) continue;
+      if (UPDATE_INFO && target.closest(INFO_SELECTOR)) return scheduleRender();
+      if (mutation.type === "characterData") continue;
+      if (INSERT_INTO_ORDER_BOOK && (target.hasAttribute("data-bti-mid-order-grid") ||
+          target.hasAttribute("data-bti-mid-order-center") || mutation.previousSibling?.matches?.(WATCHED_LISTS) ||
+          mutation.nextSibling?.matches?.(WATCHED_LISTS))) return scheduleRender();
+      for (const nodes of [addedNodes, removedNodes])
+        for (const node of nodes)
+          if (node instanceof Element && (node.matches(WATCHED_LISTS) || node.querySelector(WATCHED_LISTS)))
+            return scheduleRender();
+    }
   }
   function observePage() {
     if (document.documentElement && !observer) {
@@ -379,37 +389,33 @@ function installMidQuote() {
         childList: true,
         subtree: true,
       });
+      window.addEventListener?.("popstate", scheduleRender);
       scheduleRender();
     }
   }
-  if (SHOW_VOLUME || INSERT_INTO_ORDER_BOOK || HIDE_SIDE_INFO) {
+  if (SHOW_VOLUME || INSERT_INTO_ORDER_BOOK) {
     runtime.workerHub.onMessage(function (messageData) {
       const destination = String(messageData?.data?.destination ?? messageData?.destination ?? "");
       const bookMatch = destination.match(/\/bidoffer\/([^?/#]+)/i);
-      const tradeMatch = destination.match(/\/trade\/([^?/#]+)/i);
-      const match = bookMatch ?? tradeMatch;
+      const match = bookMatch ?? (INSERT_INTO_ORDER_BOOK && destination.match(/\/trade\/([^?/#]+)/i));
       if (!match) return;
-      const body = parseWorkerBody(messageData);
-      if (!body) return;
       const code = normalizeCode(match[1]);
-      if (code) {
-        if (bookMatch) touchLimitedMap(bookByCode, code, body);
-        else {
-          const currentPrice = finiteNumber(body.closeKrw ?? body.close ?? body.currentPrice ?? body.price);
-          if (null === currentPrice) return;
-          const previous = tradeByCode.get(code);
-          const basePrice =
-            finiteNumber(body.baseKrw ?? body.base ?? body.basePrice ?? body.previousClose ?? body.prevClose) ??
-            previous?.basePrice ??
-            null;
-          touchLimitedMap(tradeByCode, code, {
-            currentPrice,
-            basePrice,
-          });
-        }
-        if (code === currentDomesticCode()) scheduleRender();
+      if (!/^[0-9A-Z]{6}$/.test(code)) return;
+      const body = parseWorkerBody(messageData);
+      if (!body || (body.code != null && normalizeCode(body.code) !== code)) return;
+      if (bookMatch) touchLimitedMap(bookByCode, code, body);
+      else {
+        const currentPrice = quoteNumber(body.closeKrw ?? body.close ?? body.currentPrice ?? body.price);
+        if (null === currentPrice) return;
+        const previous = tradeByCode.get(code);
+        const basePrice =
+          quoteNumber(body.baseKrw ?? body.base ?? body.basePrice ?? body.previousClose ?? body.prevClose) ??
+          previous?.basePrice ??
+          null;
+        touchLimitedMap(tradeByCode, code, { currentPrice, basePrice });
       }
+      if (code === currentDomesticCode()) scheduleRender();
     });
-    onDocumentReady(observePage);
   }
+  onDocumentReady(observePage);
 }

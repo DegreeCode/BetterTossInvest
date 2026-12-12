@@ -36,9 +36,23 @@ const DEFAULTS = {
   },
 };
 const isPlainObject = (value) => value && typeof value === "object" && !Array.isArray(value);
+function settingNumber(value) {
+  if (typeof value === "number") return value;
+  return typeof value === "string" && value.trim() ? Number(value) : NaN;
+}
 function clampNumber(value, fallback, min, max) {
-  const number = Number(value);
+  const number = settingNumber(value);
   return Number.isFinite(number) ? Math.min(max, Math.max(min, Math.round(number))) : fallback;
+}
+function normalizePresets(value, fallback, max) {
+  const presets = new Set();
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const count = settingNumber(item);
+      if (Number.isInteger(count) && count >= 1 && count <= max) presets.add(count);
+    }
+  }
+  return presets.size ? [...presets].sort((a, b) => a - b) : [...fallback];
 }
 function mergeKnownSettings(target, source) {
   if (!isPlainObject(source)) return;
@@ -55,21 +69,13 @@ function mergeKnownSettings(target, source) {
 function normalizeSettings(value) {
   const settings = structuredClone(DEFAULTS);
   mergeKnownSettings(settings, value);
-  for (const key of Object.keys(settings.modules)) settings.modules[key] = !!settings.modules[key];
-  for (const key of Object.keys(DEFAULTS.midQuote)) settings.midQuote[key] = !!settings.midQuote[key];
   settings.bidAsk.maxCachedSymbols = clampNumber(settings.bidAsk.maxCachedSymbols, 1_000, 10, 10_000);
   settings.enableSec.maxTicksPerSymbol = clampNumber(settings.enableSec.maxTicksPerSymbol, 50_000, 1_000, 200_000);
   settings.enableSec.maxSymbolBuckets = clampNumber(settings.enableSec.maxSymbolBuckets, 6, 1, 30);
-  const presets = Array.isArray(settings.enableSec.presets) ? settings.enableSec.presets : [];
-  settings.enableSec.presets = [
-    ...new Set(presets.map((item) => clampNumber(item, 0, 1, 60)).filter((item) => item >= 1 && item <= 60)),
-  ].sort((a, b) => a - b);
-  if (0 === settings.enableSec.presets.length) settings.enableSec.presets = [...DEFAULTS.enableSec.presets];
-  const tickPresets = Array.isArray(settings.enableTick.presets) ? settings.enableTick.presets : [];
-  settings.enableTick.presets = [...new Set(tickPresets.map(Number).filter((item) =>
-    Number.isInteger(item) && item >= 1 && item <= Math.min(10_000, settings.enableSec.maxTicksPerSymbol),
-  ))].sort((a, b) => a - b);
-  if (settings.enableTick.presets.length === 0) settings.enableTick.presets = [...DEFAULTS.enableTick.presets];
+  settings.enableSec.presets = normalizePresets(settings.enableSec.presets, DEFAULTS.enableSec.presets, 60);
+  settings.enableTick.presets = normalizePresets(
+    settings.enableTick.presets, DEFAULTS.enableTick.presets, Math.min(10_000, settings.enableSec.maxTicksPerSymbol),
+  );
   settings.noWait.intervalMs = clampNumber(settings.noWait.intervalMs, 16, 8, 1_000);
   return settings;
 }

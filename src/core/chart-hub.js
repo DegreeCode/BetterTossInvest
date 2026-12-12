@@ -18,7 +18,9 @@ function rewriteFactory(factory, moduleId, transform, state, label) {
   try {
     const rewritten = transform(source);
     if (typeof rewritten !== "string" || rewritten === source) return null;
-    const compiled = (0, eval)(`(${rewritten})`);
+    // Function.toString() preserves numeric object method syntax, e.g. 42(m,e,r){}.
+    const expression = rewritten.replace(/^\d+\s*(?=\()/, "function ");
+    const compiled = (0, eval)(`(${expression})`);
     if (!state.patchedModules.includes(String(moduleId))) state.patchedModules.push(String(moduleId));
     return compiled;
   } catch (error) {
@@ -41,11 +43,42 @@ function configureChartFeatures(options, { enable = [], disable = [] }) {
   return { ...options, enabled_features: [...enabled], disabled_features: [...disabled] };
 }
 
+// TradingView v32 uses a renamed constructor, and both versions spread nested
+// options into the literal. Look for keys on this object, not in other widgets,
+// strings or nested configuration in the same webpack module.
+const chartLiterals = /"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|`(?:\\[\s\S]|[^`\\])*`|\/\/[^\n]*|\/\*[\s\S]*?\*\//;
+const chartConstructor = new RegExp(chartLiterals.source + "|" + /(?<![\w$])new\s+([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)\s*\(\s*\{/.source, "g");
+
+function hasChartOptions(source, start, namedWidget) {
+  const tokens = new RegExp(chartLiterals.source + "|" + /[\w$]+|\S/.source, "g");
+  tokens.lastIndex = start;
+  let depth = 0, atKey = true, datafeed = false, libraryPath = false, spread = false;
+  for (let match; (match = tokens.exec(source)); ) {
+    const token = match[0];
+    if (token.startsWith("//") || token.startsWith("/*")) continue;
+    if ("{([".includes(token)) depth++;
+    if ("})]".includes(token)) {
+      depth--;
+      if (depth < 0) break;
+    }
+    if (depth) continue;
+    if (atKey) {
+      const key = token.replace(/^["']|["']$/g, "");
+      datafeed ||= key === "datafeed";
+      libraryPath ||= key === "library_path";
+      spread ||= token === "." && source.startsWith("...", match.index);
+      if (datafeed && (namedWidget || libraryPath)) return true;
+      if (namedWidget && spread && libraryPath) return true;
+    }
+    atKey = token === ",";
+  }
+  return false;
+}
+
 function createChartHub() {
   const features = new Map();
   const constructors = new WeakMap();
   const wrappers = new WeakSet();
-  const namespaces = new WeakSet();
   const state = { patchedModules: [], lastError: null };
   let started = false;
 
@@ -110,10 +143,8 @@ function createChartHub() {
 
   function patchNamespace(namespace) {
     if (!namespace || (typeof namespace !== "object" && typeof namespace !== "function")) return namespace;
-    if (namespaces.has(namespace)) return namespace;
     try {
-      watchProperty(namespace, "widget", wrapWidget);
-      namespaces.add(namespace);
+      if (!wrappers.has(namespace.widget)) watchProperty(namespace, "widget", wrapWidget);
     } catch (error) {
       state.lastError = `TradingView 연결 실패: ${String(error)}`;
     }
@@ -129,16 +160,11 @@ function createChartHub() {
       started = true;
       runtime.webpackHub.transformFactories((factory, moduleId) => rewriteFactory(factory, moduleId, (source) => {
         if (!source.includes("datafeed") || !source.includes("disabled_features")) return null;
-        // v32는 이름이 바뀐 생성자의 datafeed와 library_path 사이에
-        // 중첩된 timeframe 및 time_scale 옵션을 펼쳐 넣는다.
         return source.replace(
-          /new\s+([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)\s*\(\s*\{/g,
+          chartConstructor,
           (match, constructor, offset) => {
-            if (!constructor.endsWith(".widget")) {
-              const options = source.slice(offset + match.length);
-              if (!/^[^{}]*\bdatafeed\s*:/.test(options) ||
-                  !/^(?:[^{}]|\{(?:[^{}]|\{[^{}]*\})*\})*?\blibrary_path\s*:/.test(options)) return match;
-            }
+            if (!constructor) return match;
+            if (!hasChartOptions(source, offset + match.length, constructor.endsWith(".widget"))) return match;
             return `new (window.__TOSS_INTEGRATED__.chartHub.wrapWidget(${constructor}))({`;
           },
         );
@@ -150,7 +176,10 @@ function createChartHub() {
       }
       // 전역 후킹을 보완하기 위해 지연 로드를 제한된 횟수로 확인한다.
       for (const delay of [25, 100, 500, 1_500, 5_000, 10_000]) {
-        setTimeout(() => patchNamespace(window.TradingView), delay);
+        setTimeout(() => {
+          try { patchNamespace(window.TradingView); }
+          catch (error) { state.lastError = String(error); }
+        }, delay);
       }
     },
   };

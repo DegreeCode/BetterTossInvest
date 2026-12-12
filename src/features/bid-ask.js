@@ -3,10 +3,10 @@ function installBidAsk(moduleState) {
   if (window.__tossNativeBidAsk?.installed) return;
   const MAX_CACHED_SYMBOLS = settings.bidAsk.maxCachedSymbols;
   const bookByCode = new Map();
-  const transportRecords = new Map();
-  const nativeRealtimeSubscriptions = new Set();
-  const tradingViewRequireByWindow = new WeakMap();
-  const bidAskClassByWindow = new WeakMap();
+  const frameRecords = new Map();
+  const subscriptionsByModel = new WeakMap();
+  const requireByChunks = new WeakMap();
+  const bidAskClassByChunks = new WeakMap();
   const state = Object.assign(moduleState, { nativeSourcesInstalled: 0 });
   const BID_ASK_OVERRIDES = Object.freeze({
     "mainSeriesProperties.bidAsk.visible": true,
@@ -62,202 +62,127 @@ function installBidAsk(moduleState) {
       level && typeof level === "object" ? firstDefined(level, ["price", "value", "bidPrice", "askPrice", "offerPrice"]) : level,
     );
   }
-  function volumeFromLevel(level) {
-    return level && typeof level === "object" ? asFiniteNumber(firstDefined(level, ["volume", "size", "quantity", "qty"])) : null;
-  }
-  function readSide(body, side, currency, exchangeRate) {
-    const isBid = "bid" === side;
-    const isKrw = "KRW" === currency;
-    const bookCurrency = String(body?.currency ?? "").toUpperCase();
-    const krwPriceKeys = isBid
-      ? ["bidPricesKrw", "bidsKrw", "bidPriceKrw"]
-      : ["offerPricesKrw", "askPricesKrw", "offersKrw", "asksKrw", "offerPriceKrw", "askPriceKrw"];
-    const volumeKeys = isBid
-      ? ["bidVolumes", "bidSizes", "bidVolume"]
-      : ["offerVolumes", "askVolumes", "offerSizes", "askSizes", "offerVolume", "askVolume"];
-    const nativeLevels = toArray(
-      firstDefined(
-        body,
-        isBid ? ["bidPrices", "bids", "bidPrice"] : ["offerPrices", "askPrices", "offers", "asks", "offerPrice", "askPrice"],
-      ),
-    );
-    const krwLevels = toArray(firstDefined(body, krwPriceKeys));
-    const selectedLevels = isKrw && krwLevels.length > 0 ? krwLevels : nativeLevels;
-    const volumes = toArray(firstDefined(body, volumeKeys));
-    const levels = selectedLevels.length > 0 ? selectedLevels : nativeLevels;
-    const shouldConvert = isKrw && 0 === krwLevels.length && "KRW" !== bookCurrency;
-    let best = null;
-    for (let index = 0; index < levels.length; index += 1) {
-      const level = levels[index];
-      let price = priceFromLevel(level);
-      if (null == price || price <= 0) continue;
-      if (shouldConvert) {
-        if (null == exchangeRate || exchangeRate <= 0) continue;
-        price *= exchangeRate;
-      }
-      const indexedVolume = asFiniteNumber(volumes[index]);
-      if (!best || (isBid ? price > best.price : price < best.price))
-        best = {
-          price,
-          volume: indexedVolume ?? volumeFromLevel(level),
-          index,
-        };
+  const bidKeys = ["bidPrices", "bids", "bidPrice"];
+  const askKeys = ["offerPrices", "askPrices", "offers", "asks", "offerPrice", "askPrice"];
+  const krwBidKeys = ["bidPricesKrw", "bidsKrw", "bidPriceKrw"];
+  const krwAskKeys = ["offerPricesKrw", "askPricesKrw", "offersKrw", "asksKrw", "offerPriceKrw", "askPriceKrw"];
+  function readSide(book, isBid, isKrw, exchangeRate) {
+    const krwLevels = isKrw ? toArray(firstDefined(book, isBid ? krwBidKeys : krwAskKeys)) : null;
+    const levels = krwLevels?.length ? krwLevels : toArray(firstDefined(book, isBid ? bidKeys : askKeys));
+    const convert = isKrw && !krwLevels.length && String(book.currency ?? "").toUpperCase() !== "KRW";
+    if (convert && !exchangeRate) return;
+    let best;
+    for (const level of levels) {
+      const price = priceFromLevel(level);
+      if (price == null || price <= 0) continue;
+      if (best == null || (isBid ? price > best : price < best)) best = price;
     }
-    // 복수 호가에서는 TradingView 네이티브 라인에 표시할 최우선 호가를 고른다.
-    return best;
+    if (best == null) return;
+    const result = convert ? best * exchangeRate : best;
+    if (Number.isFinite(result) && result > 0) return result;
   }
-  function inferExchangeRate(book, trade, previousRate) {
-    const pairs = [
-      [trade?.closeKrwDecimal ?? trade?.closeKrw, trade?.close],
-      [trade?.baseKrwDecimal ?? trade?.baseKrw, trade?.base],
-    ];
-    const nativeBid = toArray(firstDefined(book, ["bidPrices", "bids", "bidPrice"]));
-    const krwBid = toArray(firstDefined(book, ["bidPricesKrw", "bidsKrw", "bidPriceKrw"]));
-    const nativeAsk = toArray(firstDefined(book, ["offerPrices", "askPrices", "offers", "asks", "offerPrice", "askPrice"]));
-    const krwAsk = toArray(
-      firstDefined(book, ["offerPricesKrw", "askPricesKrw", "offersKrw", "asksKrw", "offerPriceKrw", "askPriceKrw"]),
-    );
-    if (nativeBid.length && krwBid.length) pairs.push([priceFromLevel(krwBid[0]), priceFromLevel(nativeBid[0])]);
-    if (nativeAsk.length && krwAsk.length) pairs.push([priceFromLevel(krwAsk[0]), priceFromLevel(nativeAsk[0])]);
-    for (const [krwValue, nativeValue] of pairs) {
-      const krw = asFiniteNumber(krwValue);
-      const native = asFiniteNumber(nativeValue);
-      if (null != krw && null != native && krw > 0 && native > 0) {
-        const rate = krw / native;
-        if (Number.isFinite(rate) && rate > 0) return rate;
-      }
-    }
-    return previousRate ?? null;
+  function exchangeRateFrom(krwValue, nativeValue) {
+    const krw = asFiniteNumber(krwValue);
+    const native = asFiniteNumber(nativeValue);
+    if (krw == null || krw <= 0 || native == null || native <= 0) return null;
+    const rate = krw / native;
+    return Number.isFinite(rate) && rate > 0 ? rate : null;
+  }
+  function bookExchangeRate(book) {
+    const level = (keys) => priceFromLevel(toArray(firstDefined(book, keys))[0]);
+    return exchangeRateFrom(level(krwBidKeys), level(bidKeys))
+      ?? exchangeRateFrom(level(krwAskKeys), level(askKeys));
   }
 
-  function touchEntry(code, patch) {
-    const next = {
-      ...(bookByCode.get(code) ?? {
-        book: null,
-        trade: null,
-        exchangeRate: null,
-        updatedAt: 0,
-      }),
-      ...patch,
-      updatedAt: Date.now(),
-    };
-    next.exchangeRate = inferExchangeRate(next.book, next.trade, next.exchangeRate);
+  function touchEntry(code, { book, trade }) {
+    const entry = bookByCode.get(code) ?? {};
+    if (book) {
+      entry.book = book;
+      entry.bookRate = bookExchangeRate(book);
+      entry.nativePrices = entry.krwPrices = null;
+    }
+    if (trade) {
+      entry.tradeRate = exchangeRateFrom(trade.closeKrwDecimal ?? trade.closeKrw, trade.close)
+        ?? exchangeRateFrom(trade.baseKrwDecimal ?? trade.baseKrw, trade.base);
+    }
+    const rate = entry.tradeRate ?? entry.bookRate ?? entry.exchangeRate;
+    if (entry.exchangeRate !== rate) {
+      entry.exchangeRate = rate;
+      entry.krwPrices = null;
+    }
     // Map의 삽입 순서를 LRU처럼 사용해 장시간 열린 탭의 메모리 사용을 제한한다.
     bookByCode.delete(code);
-    bookByCode.set(code, next);
+    bookByCode.set(code, entry);
     while (bookByCode.size > MAX_CACHED_SYMBOLS) bookByCode.delete(bookByCode.keys().next().value);
-    return next;
   }
   function resolveBidAskPrices(record) {
     const entry = bookByCode.get(record.code);
     if (!entry?.book) return null;
-    let currency = "";
+    let currency = entry.book.currency;
     try {
-      currency = String(record.model?.mainSeries?.()?.symbolInfo?.()?.currency_code ?? entry.book.currency ?? "").toUpperCase();
-    } catch {
-      currency = String(entry.book.currency ?? "").toUpperCase();
-    }
-    const { bid, ask, locked } = (function (book, currency, exchangeRate) {
-      const bid = readSide(book, "bid", currency, exchangeRate);
-      const ask = readSide(book, "ask", currency, exchangeRate);
-      return {
-        bid,
-        ask,
-        // KRX/NXT 통합호가가 잠시 같은 가격에 잠기는 경우 가격을 인위적으로
-        // 벌리지 않는다. TradingView에는 같은 값 두 개를 그대로 전달한다.
-        locked: null != bid && null != ask && bid.price === ask.price,
-      };
-    })(entry.book, currency, entry.exchangeRate);
-    return bid || ask
-      ? {
-          bid: bid?.price,
-          ask: ask?.price,
-          locked,
-        }
-      : null;
+      currency = record.model.mainSeries().symbolInfo()?.currency_code ?? currency;
+    } catch {}
+    // 체결만 바뀐 경우와 같은 종목을 표시하는 여러 차트가 최우선 호가 계산을 공유한다.
+    const isKrw = String(currency ?? "").toUpperCase() === "KRW";
+    const key = isKrw ? "krwPrices" : "nativePrices";
+    return entry[key] ??= {
+      bid: readSide(entry.book, true, isKrw, entry.exchangeRate),
+      ask: readSide(entry.book, false, isKrw, entry.exchangeRate),
+    };
   }
 
   function emitNativeRecord(record) {
     const prices = resolveBidAskPrices(record);
-    if (prices)
-      try {
-        record.callback(
-          record.symbol,
-          {
-            bid: prices.bid,
-            ask: prices.ask,
-          },
-          null,
-        );
-      } catch (error) {
-        warn("매수·매도 호가선 갱신에 실패했습니다.", error);
-      }
+    if (!prices || (prices.bid == null && prices.ask == null)) {
+      record.lastBid = record.lastAsk = undefined;
+      return;
+    }
+    if (prices.bid === record.lastBid && prices.ask === record.lastAsk) return;
+    try {
+      // KRX/NXT 통합호가가 같은 가격에 잠기면 같은 값 두 개를 그대로 전달한다.
+      record.callback(record.symbol, { ...prices }, null);
+      record.lastBid = prices.bid;
+      record.lastAsk = prices.ask;
+    } catch (error) {
+      warn("매수·매도 호가선 갱신에 실패했습니다.", error);
+    }
   }
   function emitNativeCode(code) {
-    for (const record of [...nativeRealtimeSubscriptions]) if (record.code === code) emitNativeRecord(record);
+    for (const [frame, { models }] of frameRecords) {
+      if (!frame.isConnected) continue;
+      for (const model of models) {
+        const subscriptions = subscriptionsByModel.get(model);
+        if (!subscriptions) continue;
+        for (const record of [...subscriptions.values()]) {
+          if (record.code === code && subscriptions.get(record.callback) === record) emitNativeRecord(record);
+        }
+      }
+    }
   }
-  function enforceChart(chart) {
-    const visibleProperty = (function (chart) {
-      try {
-        const model = chart?._chartWidget?.model?.()?.model?.();
-        const properties = model?.mainSeries?.()?.properties?.();
-        return properties?.child?.("bidAsk")?.child?.("visible") ?? null;
-      } catch {
-        return null;
-      }
-    })(chart);
-    const labelsProperty = (function (chart) {
-      try {
-        const model = chart?._chartWidget?.model?.()?.model?.();
-        return model?.properties?.()?.childs?.()?.scalesProperties?.childs?.()?.showBidAskLabels ?? null;
-      } catch {
-        return null;
-      }
-    })(chart);
-    let handledInternally = false;
-    let changed = false;
-    if (visibleProperty) {
-      handledInternally = true;
-      try {
-        if (true !== visibleProperty.value?.()) {
-          visibleProperty.setValue(true);
-          changed = true;
-        }
-      } catch {
-        // 공개 override API로 이어서 시도한다.
-        handledInternally = false;
-      }
+  function enforceChart(chart, model) {
+    try {
+      const visible = model?.mainSeries?.()?.properties?.()?.child?.("bidAsk")?.child?.("visible");
+      const labels = model?.properties?.()?.childs?.()?.scalesProperties?.childs?.()?.showBidAskLabels;
+      if (visible && visible.value?.() !== true) visible.setValue(true);
+      if (labels && labels.value?.() !== true) labels.setValue(true);
+      if (visible && labels) return;
+    } catch {
+      // 내부 속성 중 하나라도 처리하지 못하면 공개 API로 두 설정을 모두 적용한다.
     }
-    if (labelsProperty) {
-      handledInternally = true;
-      try {
-        if (true !== labelsProperty.value?.()) {
-          labelsProperty.setValue(true);
-          changed = true;
-        }
-      } catch {
-        handledInternally = false;
-      }
-    }
-    if (handledInternally) return changed;
     try {
       chart?.applyOverrides?.(BID_ASK_OVERRIDES);
-      return true;
-    } catch {
-      return false;
-    }
+    } catch {}
   }
   async function loadBidAskClass(frameWindow) {
-    const existing = bidAskClassByWindow.get(frameWindow);
+    // iframe이 새로 로드되어도 WindowProxy는 유지되므로 런타임의 청크 배열을 키로 쓴다.
+    const chunks = frameWindow?.webpackChunktradingview;
+    if (!chunks?.push) throw new Error("TradingView webpack runtime is not ready");
+    const existing = bidAskClassByChunks.get(chunks);
     if (existing) return existing;
     const pending = (async () => {
       const webpackRequire = (function loadTradingViewRuntime() {
-        const cached = tradingViewRequireByWindow.get(frameWindow);
+        const cached = requireByChunks.get(chunks);
         if (cached) return cached;
-        const chunks = frameWindow?.webpackChunktradingview;
-        if (!chunks?.push) {
-          throw new Error("TradingView webpack runtime is not ready");
-        }
         let webpackRequire = null;
         const runtimeChunkId = `toss_bidask_${Date.now()}_${Math.random().toString(36).slice(2)}`;
         chunks.push([
@@ -268,7 +193,7 @@ function installBidAsk(moduleState) {
           },
         ]);
         if (typeof webpackRequire !== "function") throw new Error("TradingView webpack require capture failed");
-        tradingViewRequireByWindow.set(frameWindow, webpackRequire);
+        requireByChunks.set(chunks, webpackRequire);
         return webpackRequire;
       })();
       const findClass = () => {
@@ -308,52 +233,39 @@ function installBidAsk(moduleState) {
       }
       return BidAsk;
     })();
-    bidAskClassByWindow.set(frameWindow, pending);
+    bidAskClassByChunks.set(chunks, pending);
     try {
       return await pending;
     } catch (error) {
-      bidAskClassByWindow.delete(frameWindow); // 지연 초기화/일시적인 청크 로드 실패 후 재시도한다.
+      bidAskClassByChunks.delete(chunks); // 지연 초기화/일시적인 청크 로드 실패 후 재시도한다.
       throw error;
     }
   }
-  function createBidAskProvider(model) {
-    const records = new Map();
+  function createBidAskProvider(frame, model, records) {
     return {
       subscribeRealtime(symbol, callback) {
-        const previous = records.get(callback);
-        if (previous) nativeRealtimeSubscriptions.delete(previous);
-        const record = {
-          model,
-          symbol: String(symbol),
-          code: normalizeCode(symbol),
-          callback,
-        };
+        const record = { model, symbol: String(symbol), code: normalizeCode(symbol), callback };
         records.set(callback, record);
-        nativeRealtimeSubscriptions.add(record);
         queueMicrotask(() => {
-          if (records.get(callback) === record) emitNativeRecord(record);
+          if (!frame.isConnected || !frameRecords.get(frame)?.models.has(model)) return;
+          if (subscriptionsByModel.get(model) === records && records.get(callback) === record) emitNativeRecord(record);
         });
       },
-      unsubscribeRealtime(_symbol, callback) {
+      unsubscribeRealtime(symbol, callback) {
         const record = records.get(callback);
-        if (record) {
-          nativeRealtimeSubscriptions.delete(record);
-          records.delete(callback);
-        }
+        if (record && (symbol == null || record.symbol === String(symbol))) records.delete(callback);
       },
     };
   }
 
-  async function installNativeSource(record, chart) {
-    const model = chart?._chartWidget?.model?.()?.model?.();
-    if (!model) return false;
-    if (model.hasCustomSource?.("bidask")) return true;
-    const frameWindow = record.frame?.contentWindow;
-    if (!frameWindow) return false;
-    const BidAsk = await loadBidAskClass(frameWindow);
-    if (!record.frame.isConnected) return false;
-    if (model.hasCustomSource?.("bidask")) return true;
-    const provider = createBidAskProvider(model);
+  async function installNativeSource(record, chart, model) {
+    const { frame } = record;
+    const BidAsk = await loadBidAskClass(frame.contentWindow);
+    // 청크 로드 중 차트나 iframe이 교체된 경우 이전 모델에는 소스를 설치하지 않는다.
+    if (!frame.isConnected || frameRecords.get(frame) !== record || !record.models.has(model)
+      || chart?._chartWidget?.model?.()?.model?.() !== model || model.hasCustomSource?.("bidask")) return;
+    const subscriptions = new Map();
+    const provider = createBidAskProvider(frame, model, subscriptions);
     const series = model.mainSeries();
     const originalCurrencyCheck = series.isConvertedToOtherCurrency;
     const originalUnitCheck = series.isConvertedToOtherUnit;
@@ -386,66 +298,52 @@ function installBidAsk(moduleState) {
       series.isConvertedToOtherCurrency = originalCurrencyCheck;
       series.isConvertedToOtherUnit = originalUnitCheck;
     }
+    subscriptionsByModel.set(model, subscriptions);
     state.nativeSourcesInstalled += 1;
     state.lastError = null;
-    return true;
   }
-  function patchTransport(id, frame) {
-    const transport = window[id];
-    if (!transport || typeof transport !== "object") return;
-    let record = transportRecords.get(id);
-    if (record && record.transport === transport) {
-      if (frame) record.frame = frame;
-    } else {
-      record = {
-        id,
-        frame,
-        transport,
-      };
-      transportRecords.set(id, record);
+  function patchFrame(frame) {
+    let record = frameRecords.get(frame);
+    if (!record) {
+      record = { frame, models: new Set(), pending: new WeakSet() };
+      frameRecords.set(frame, record);
     }
-    const iframe = record.frame ?? document.getElementById(id);
-    const api = iframe?.contentWindow?.tradingViewApi;
-    if (!api) return;
-    let count = 0;
+    record.models.clear();
+    let api, count;
     try {
-      count = api.chartsCount?.() ?? 0;
+      api = frame.contentWindow?.tradingViewApi;
+      count = api?.chartsCount?.() ?? 0;
     } catch {
       return;
     }
     for (let index = 0; index < count; index += 1)
       try {
         const chart = api.chart(index);
-        enforceChart(chart);
         const model = chart?._chartWidget?.model?.()?.model?.();
-        if (!model || model.hasCustomSource?.("bidask")) continue;
-        record.nativeSourcePromises ??= new WeakMap();
-        if (!record.nativeSourcePromises.has(model) && performance.now() >= (record.retryAfter ?? 0)) {
-          const promise = installNativeSource(record, chart).then((installed) => {
-            if (!installed) record.nativeSourcePromises.delete(model);
-          }).catch((error) => {
-            record.nativeSourcePromises.delete(model);
-            record.retryAfter = performance.now() + 5_000;
-            const message = String(error);
-            state.lastError = message;
-            if (record.lastError !== message) warn("차트에 매수·매도 호가선을 추가하지 못했습니다.", error);
-            record.lastError = message;
-          });
-          record.nativeSourcePromises.set(model, promise);
-        }
+        enforceChart(chart, model);
+        if (!model) continue;
+        record.models.add(model);
+        if (record.pending.has(model) || (model.hasCustomSource?.("bidask") ?? subscriptionsByModel.has(model))) continue;
+        subscriptionsByModel.delete(model);
+        if (performance.now() < (record.retryAfter ?? 0)) continue;
+        record.pending.add(model);
+        installNativeSource(record, chart, model).catch((error) => {
+          if (frameRecords.get(frame) !== record || !record.models.has(model)) return;
+          record.retryAfter = performance.now() + 5_000;
+          const message = String(error);
+          state.lastError = message;
+          if (record.lastError !== message) warn("차트에 매수·매도 호가선을 추가하지 못했습니다.", error);
+          record.lastError = message;
+        }).finally(() => record.pending.delete(model));
       } catch {
         // iframe가 레이아웃을 바꾸는 중이면 다음 탐색에서 다시 처리한다.
       }
   }
   function scanTradingViewTransports() {
     if (runtime.navigationWorkPaused()) return;
-    const liveIds = new Set();
-    for (const frame of document.querySelectorAll('iframe[id^="tradingview_"]')) if (frame.id) liveIds.add(frame.id);
-    for (const id of liveIds) patchTransport(id, document.getElementById(id));
-    for (const [id, record] of transportRecords) {
-      const frame = record.frame;
-      if (!(window[id] || (frame && frame.isConnected))) transportRecords.delete(id);
-    }
+    const frames = new Set(document.querySelectorAll('iframe[id^="tradingview_"]'));
+    for (const frame of frameRecords.keys()) if (!frames.has(frame)) frameRecords.delete(frame);
+    for (const frame of frames) patchFrame(frame);
   }
   Object.defineProperty(window, "__tossNativeBidAsk", {
     configurable: true,
@@ -459,45 +357,16 @@ function installBidAsk(moduleState) {
     const tradeMatch = destination.match(/\/trade\/([^?/#]+)/i);
     if (!bookMatch && !tradeMatch) return;
     const body = parseWorkerBody(messageData);
-    if (body) {
-      if (bookMatch) {
-        const code = normalizeCode(body.code ?? bookMatch[1]);
-        if (!code) return;
-        touchEntry(code, {
-          book: body,
-        });
-        emitNativeCode(code);
-        return;
-      }
-      if (tradeMatch) {
-        const code = normalizeCode(body.code ?? tradeMatch[1]);
-        if (!code) return;
-        touchEntry(code, {
-          trade: body,
-        });
-        emitNativeCode(code);
-      }
-    }
+    if (!body || typeof body !== "object" || Array.isArray(body)) return;
+    const code = normalizeCode((bookMatch ?? tradeMatch)[1]);
+    if (!code || (body.code != null && normalizeCode(body.code) !== code)) return;
+    touchEntry(code, bookMatch ? { book: body } : { trade: body });
+    emitNativeCode(code);
   });
-  (function () {
-    scanTradingViewTransports();
-    const root = document.documentElement;
-    if (root && typeof MutationObserver === "function")
-      new MutationObserver((mutations) => {
-        for (const mutation of mutations)
-          for (const node of mutation.addedNodes)
-            if (
-              node instanceof Element &&
-              (node.matches('iframe[id^="tradingview_"]') || node.querySelector('iframe[id^="tradingview_"]'))
-            ) {
-              queueMicrotask(scanTradingViewTransports);
-              return;
-            }
-      }).observe(root, {
-        childList: true,
-        subtree: true,
-      });
-    // DOM 변경으로 포착되지 않는 차트 전환만 저빈도 탐색으로 보완한다.
-    setInterval(scanTradingViewTransports, 500);
-  })();
+  // 문서 전체의 DOM 변경을 감시하지 않고 iframe 로드와 기존 차트 전환만 확인한다.
+  document.addEventListener("load", (event) => {
+    if (event.target?.matches?.('iframe[id^="tradingview_"]')) scanTradingViewTransports();
+  }, true);
+  scanTradingViewTransports();
+  setInterval(scanTradingViewTransports, 500);
 }

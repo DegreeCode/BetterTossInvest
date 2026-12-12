@@ -1,21 +1,21 @@
 function createTradeSources(trades, resolutions) {
   const { currentInstrumentCode, normalizeInstrumentCode, isFuturesInstrument } = resolutions;
   const { getBucket, addTick, notifyTick, hasBucket } = trades;
-  const lastIndexSeedPrices = new Map();
-  const indexSeedAttempts = new Map();
+  const renderedRows = new WeakMap();
+  let renderedTitle, titleCode;
+  let indexSeedAttempts = 0;
   let lastObservedPathname = location.pathname;
   let scanTimer = null;
 
   function parseDisplayedNumber(text) {
     if (typeof text !== "string") return null;
-    const number = Number(text.replace(/[^0-9.+-]/g, ""));
-    return Number.isFinite(number) ? number : null;
+    return finiteNumber(text.replace(/[^0-9.+-]/g, ""));
   }
 
   function parseTableTime(text) {
     const match = String(text)
       .trim()
-      .match(/^(\d{1,2}):(\d{2}):(\d{2})$/);
+      .match(/^([01]?\d|2[0-3]):([0-5]\d):([0-5]\d)$/);
     if (!match) return null;
     const now = new Date();
     const time = new Date(now);
@@ -24,8 +24,9 @@ function createTradeSources(trades, resolutions) {
     return time.getTime();
   }
   function parseIncomingTime(value) {
+    if (typeof value !== "string" && typeof value !== "number") return null;
     if (typeof value === "string" && /^\d{1,2}:\d{2}:\d{2}$/.test(value.trim())) return parseTableTime(value);
-    const time = new Date(value ?? "").getTime();
+    const time = new Date(value).getTime();
     return Number.isFinite(time) ? time : null;
   }
   function isRealtimeTradesTable(table) {
@@ -40,10 +41,9 @@ function createTradeSources(trades, resolutions) {
     return false;
   }
   function seedIndexPrice(code) {
-    const titleMatch = document.title.match(/^\s*([+-]?\d[\d,]*(?:\.\d+)?)/);
+    const titleMatch = renderedTitle.match(/^\s*([+-]?\d[\d,]*(?:\.\d+)?)/);
     const price = titleMatch ? parseDisplayedNumber(titleMatch[1]) : null;
-    if (price == null || price <= 0 || lastIndexSeedPrices.get(code) === price) return;
-    lastIndexSeedPrices.set(code, price);
+    if (price == null || price <= 0) return;
     addTick(code, {
       time: Date.now(),
       volume: 0,
@@ -63,19 +63,27 @@ function createTradeSources(trades, resolutions) {
   }
 
   function scanLoadedTrades() {
-    scanTimer = null;
+    // getBars can request a synchronous scan before the scheduled scan runs.
+    cancelTradesScan();
+    if (lastObservedPathname !== location.pathname) {
+      lastObservedPathname = location.pathname;
+      indexSeedAttempts = 0;
+    }
     const code = currentInstrumentCode();
+    // During SPA navigation the old title and rows can outlive the URL.
+    const title = document.title;
+    if (title !== renderedTitle) {
+      renderedTitle = title;
+      titleCode = code;
+    }
     if (!code) return;
     // Index pages have no executions table. Seed one bar from the price that
     // Toss already rendered, then let the existing index WebSocket update it.
     // This reads the DOM/title only and issues no request.
     if (/^\/indices\//.test(location.pathname)) {
-      seedIndexPrice(code);
-      if (getBucket(code).ticks.length === 0) {
-        const attempts = (indexSeedAttempts.get(code) ?? 0) + 1;
-        indexSeedAttempts.set(code, attempts);
-        if (attempts < 20) scheduleTradesScan(250);
-      } else indexSeedAttempts.delete(code);
+      const bucket = getBucket(code);
+      if (!bucket.ticks.length && titleCode === code) seedIndexPrice(code);
+      if (!bucket.ticks.length && ++indexSeedAttempts < 20) scheduleTradesScan(250);
       return;
     }
     let table = null;
@@ -90,20 +98,31 @@ function createTradeSources(trades, resolutions) {
       const cells = row.cells;
       if (cells.length < 5) continue;
       const priceText = cells[0].textContent?.trim() ?? "";
+      const volumeText = cells[1].textContent;
+      const cumulativeText = cells[3].textContent;
+      const timeText = cells[4].textContent;
+      const previous = renderedRows.get(row);
+      if (previous && previous.priceText === priceText && previous.volumeText === volumeText &&
+          previous.cumulativeText === cumulativeText && previous.timeText === timeText) {
+        if (previous.code === code) parsed.push(previous.tick);
+        continue;
+      }
       const price = parseDisplayedNumber(priceText);
-      const volume = parseDisplayedNumber(cells[1].textContent ?? "");
-      const cumulativeVolume = parseDisplayedNumber(cells[3].textContent ?? "");
-      const time = parseTableTime(cells[4].textContent ?? "");
-      if (null != price && null != volume && null != time)
-        parsed.push({
-          time,
-          volume,
-          cumulativeVolume,
-          priceUsd: priceText.includes("$") ? price : null,
-          priceKrw: priceText.includes("$") ? null : price,
-          source: "loaded-trades-table",
-          isTrade: true,
-        });
+      const volume = parseDisplayedNumber(volumeText);
+      const cumulativeVolume = parseDisplayedNumber(cumulativeText);
+      const time = parseTableTime(timeText);
+      if (price == null || volume == null || time == null) continue;
+      const tick = {
+        time,
+        volume,
+        cumulativeVolume,
+        priceUsd: priceText.includes("$") ? price : null,
+        priceKrw: priceText.includes("$") ? null : price,
+        source: "loaded-trades-table",
+        isTrade: true,
+      };
+      renderedRows.set(row, { code, priceText, volumeText, cumulativeText, timeText, tick });
+      parsed.push(tick);
     }
     // The table is newest-first. Reverse before the stable time sort so trades
     // sharing the same displayed second retain their chronological direction.
@@ -113,43 +132,46 @@ function createTradeSources(trades, resolutions) {
   function scheduleTradesScan(delay = 30) {
     if (null == scanTimer) scanTimer = setTimeout(scanLoadedTrades, delay);
   }
+  function cancelTradesScan() {
+    if (scanTimer != null) clearTimeout(scanTimer);
+    scanTimer = null;
+  }
 
   function observeWorkerMessage(data) {
     if (!data || "send" !== data.scope || "messageReceived" !== data.type) return;
-    const destination = String(data.data?.destination ?? "");
-    const body = data.data?.message?.body;
-    if (typeof body !== "string") return;
-    let parsed;
-    try { parsed = JSON.parse(body); } catch { return; }
-    const destinationCode = normalizeInstrumentCode(destination.split("/").pop());
-    const code = normalizeInstrumentCode(parsed?.code ?? parsed?.productCode ?? parsed?.stockCode ?? destinationCode);
+    const destination = String(data.data?.destination ?? data.destination ?? "").split(/[?#]/, 1)[0];
+    if (destination.includes("/bidoffer/")) return;
+    const parsed = parseWorkerBody(data);
+    if (!parsed) return;
+    const destinationCode = normalizeInstrumentCode(destination.slice(destination.lastIndexOf("/") + 1));
+    const code = normalizeInstrumentCode(parsed.code ?? parsed.productCode ?? parsed.stockCode ?? destinationCode);
     const currentCode = currentInstrumentCode();
     if (!code || (code !== currentCode && !hasBucket(code))) return;
     if (destinationCode && destinationCode.toUpperCase() !== code.toUpperCase()) return;
-    const isIndicatorUpdate = /\/stock\/index\//.test(destination) || /^\/indices\//.test(location.pathname);
-    const isFuturesUpdate = isFuturesInstrument(code) && /\/stock\/index\//.test(destination);
-    const parsedTime = new Date(parsed?.dt ?? "").getTime();
-    const time = Number.isFinite(parsedTime) ? parsedTime : isIndicatorUpdate && !isFuturesUpdate ? Date.now() : NaN;
-    const close = finiteNumber(parsed?.close);
-    const closeKrw = finiteNumber(parsed?.closeKrw);
-    const volume = finiteNumber(parsed?.volume) ?? (isIndicatorUpdate ? 0 : null);
+    const indexTopic = destination.includes("/stock/index/");
+    const isIndicatorUpdate = indexTopic || (code === currentCode && /^\/indices\//.test(location.pathname));
+    const isTrade = destination.includes("/trade/") || (indexTopic && isFuturesInstrument(code));
+    const time = parseIncomingTime(parsed.dt) ?? (isIndicatorUpdate && !isTrade ? Date.now() : null);
+    const close = finiteNumber(parsed.close);
+    const closeKrw = finiteNumber(parsed.closeKrw);
+    const volume = finiteNumber(parsed.volume) ?? (isIndicatorUpdate || destination.includes("/quote/") ? 0 : null);
     if (!Number.isFinite(time) || volume == null || (close == null && closeKrw == null)) return;
     addTick(code, {
       time,
-      volume,
-      cumulativeVolume: finiteNumber(parsed?.cumulativeVolume),
+      // Quote and summary snapshots can repeat the last trade or session volume.
+      volume: isTrade || indexTopic ? volume : 0,
+      cumulativeVolume: finiteNumber(parsed.cumulativeVolume),
       priceUsd: close,
       priceKrw: closeKrw,
-      session: parsed?.session,
+      session: parsed.session,
       source: "existing-websocket",
-      isTrade: Number.isFinite(parsedTime) && (/\/trade\//.test(destination) || isFuturesUpdate),
+      isTrade,
     });
   }
 
-  function ingestTickResponse(url, payload) {
-    const match = String(url).match(/\/api\/v2\/stock-prices\/([^/?]+)\/ticks(?:\?|$)/);
-    if (!match) return;
-    const code = decodeURIComponent(match[1]);
+  function ingestTickResponse(code, payload) {
+    // The symbol may have been evicted while the cloned body was being read.
+    if (code !== currentInstrumentCode() && !hasBucket(code)) return;
     const rows = Array.isArray(payload)
       ? payload
       : Array.isArray(payload?.data)
@@ -178,29 +200,32 @@ function createTradeSources(trades, resolutions) {
   function observeTickResponses() {
     if (typeof window.fetch !== "function" || window.fetch.__tossLocalSecondsTapped) return;
     const originalFetch = window.fetch;
-    async function observedFetch(...args) {
-      const response = await originalFetch.apply(this, args);
+    const tickPath = /^[^?#]*\/api\/v2\/stock-prices\/([^/?#]+)\/ticks(?:[?#]|$)/;
+    function observedFetch(...args) {
+      const request = originalFetch.apply(this, args);
       try {
         const input = args[0];
-        const url = typeof input === "string" || input instanceof URL ? String(input) : String(input?.url ?? response?.url ?? "");
-        if (/\/api\/v2\/stock-prices\/[^/?]+\/ticks(?:\?|$)/.test(url))
-          response
-            .clone()
-            .json()
-            .then((payload) =>
-              ingestTickResponse(url, payload),
-            )
-            .catch(() => {});
+        const url = typeof input === "string" || input instanceof URL ? String(input) : input?.url;
+        const match = url && tickPath.exec(url);
+        if (url && !match) return request;
+        // Attach before returning so the clone precedes the caller's body read.
+        // Unrelated fetches retain their original promise and scheduling.
+        request.then((response) => {
+          if (response.ok === false) return;
+          const code = normalizeInstrumentCode((match || tickPath.exec(response.url))?.[1]);
+          if (!code || (code !== currentInstrumentCode() && !hasBucket(code))) return;
+          return response.clone().json().then((payload) => ingestTickResponse(code, payload));
+        }).catch(() => {});
       } catch {
         // Observing the already-issued response must never affect Toss's request.
       }
-      return response;
+      return request;
     }
     Object.setPrototypeOf(observedFetch, originalFetch);
     Object.defineProperty(observedFetch, "__tossLocalSecondsTapped", {
       value: true,
     });
-    window.fetch = observedFetch;
+    Reflect.set(window, "fetch", observedFetch);
   }
 
   function start() {
@@ -211,11 +236,17 @@ function createTradeSources(trades, resolutions) {
       new MutationObserver(() => {
         if (lastObservedPathname !== location.pathname) {
           lastObservedPathname = location.pathname;
+          indexSeedAttempts = 0;
+          cancelTradesScan();
           scheduleTradesScan(120);
           return;
         }
+        if (scanTimer != null) return;
         const code = currentInstrumentCode();
-        if (/^\/(?:stocks|indices)\//.test(location.pathname) && code && getBucket(code).ticks.length === 0) scheduleTradesScan(250);
+        if (!code || !/^\/(?:stocks|indices)\//.test(location.pathname)) return;
+        if (hasBucket(code) && getBucket(code).ticks.length) return;
+        if (indexSeedAttempts >= 20 && renderedTitle === document.title) return;
+        scheduleTradesScan(250);
       }).observe(document.documentElement, { childList: true, subtree: true });
     });
   }

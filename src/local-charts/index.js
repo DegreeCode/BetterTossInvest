@@ -34,31 +34,37 @@ function installLocalCharts(moduleState) {
   const sources = createTradeSources(trades, resolutions);
   installLegacyTickCompatibility(state, resolutions);
   const chartWidgets = new Set();
-  const pendingChartResets = new Map();
-  let chartResetTimer = null;
-  function scheduleTickChartReset(code, count) {
-    const resolution = `${count}T`;
-    pendingChartResets.set(JSON.stringify([code, resolution]), { code, resolution });
-    if (chartResetTimer != null) return;
-    chartResetTimer = setTimeout(() => {
-      chartResetTimer = null;
-      const requests = [...pendingChartResets.values()];
-      pendingChartResets.clear();
-      for (const reference of chartWidgets) {
-        const widget = reference.deref();
-        if (!widget || (widget._iFrame && !widget._iFrame.isConnected)) { chartWidgets.delete(reference); continue; }
+  let pendingChartResets = new Map();
+  function* liveWidgets() {
+    for (const reference of chartWidgets) {
+      const widget = reference.deref();
+      if (!widget || widget._iFrame?.isConnected === false) chartWidgets.delete(reference);
+      else yield widget;
+    }
+  }
+  function resetCharts() {
+    const requests = pendingChartResets;
+    pendingChartResets = new Map();
+    for (const widget of liveWidgets()) {
+      let count;
+      try { count = widget.chartsCount(); } catch { continue; }
+      for (let index = 0; index < count; index++) {
         try {
-          for (let index = 0; index < widget.chartsCount(); index += 1) {
-            const chart = widget.chart(index);
-            if (requests.some((request) => request.resolution === String(chart.resolution()) && request.code === normalizeInstrumentCode(chart.symbol()))) {
-              chart.resetData();
-            }
-          }
+          const chart = widget.chart(index);
+          const symbols = requests.get(String(chart.resolution()));
+          if (symbols?.has(normalizeInstrumentCode(chart.symbol()))) chart.resetData();
         } catch {
-          // 제거 중인 차트는 다음 위젯으로 넘어간다.
+          // 레이아웃 전환 중 제거된 차트가 있어도 나머지 차트는 계속 갱신한다.
         }
       }
-    }, 0);
+    }
+  }
+  function scheduleTickChartReset(code, count, unit = "T") {
+    if (!pendingChartResets.size) setTimeout(resetCharts, 0);
+    const resolution = `${count}${unit}`;
+    let symbols = pendingChartResets.get(resolution);
+    if (!symbols) pendingChartResets.set(resolution, symbols = new Set());
+    symbols.add(code);
   }
   const wrapDatafeed = createLocalDatafeed({
     state, trades, resolutions, scanLoadedTrades: sources.scanLoadedTrades, scheduleTickChartReset,
@@ -80,13 +86,9 @@ function installLocalCharts(moduleState) {
     },
     onCreated(widget) {
       patchWidgetTime(widget);
-      if (ticksEnabled) {
-        for (const reference of chartWidgets) {
-          const previous = reference.deref();
-          if (!previous || (previous._iFrame && !previous._iFrame.isConnected)) chartWidgets.delete(reference);
-        }
-        chartWidgets.add(new WeakRef(widget));
-      }
+      // Also prune dead weak references when no late updates trigger a reset.
+      for (const previous of liveWidgets()) if (previous === widget) return;
+      chartWidgets.add(new WeakRef(widget));
       state.tradingViewPatched = true;
       state.widgetsCaptured += 1;
       const ready = () => {
@@ -94,13 +96,13 @@ function installLocalCharts(moduleState) {
           const chart = widget.activeChart();
           const syncResolution = () => { state.activeResolution = String(chart.resolution()); };
           syncResolution();
-          chart.onIntervalChanged?.().subscribe(null, syncResolution);
+          chart.onIntervalChanged?.()?.subscribe?.(null, syncResolution);
         } catch (error) {
           state.lastError = String(error);
         }
       };
       if (typeof widget.chartReady === "function") widget.chartReady().then(ready).catch((error) => { state.lastError = String(error); });
-      else widget.onChartReady(ready);
+      else widget.onChartReady?.(ready);
     },
   });
 }
